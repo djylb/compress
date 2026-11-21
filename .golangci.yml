@@ -1,0 +1,80 @@
+version: "2"
+
+linters:
+  default: all
+  disable:
+    # Formatting and naming style that gofmt and the code's idiom already
+    # settle: blank-line placement, short names in short scopes, the
+    # if err := f(); err != nil form, embedded-field spacing.
+    - wsl
+    - wsl_v5
+    - nlreturn
+    - varnamelen
+    - noinlineerr
+    - embeddedstructfieldcheck
+    - lll
+    # Zero values are ready to use; literals name only the fields they set.
+    - exhaustruct
+    - exhaustruct_v5
+    # Methods are ordered by topic, next to the code they serve.
+    - funcorder
+    # Deprecated, replaced by gomodguard_v2.
+    - gomodguard
+    # No import rules: the core has no dependencies.
+    - depguard
+    # The frame parsers and the stream's read and write paths are state
+    # machines written out in one function, and the tests spell out their
+    # steps.
+    - cyclop
+    - funlen
+    - gocognit
+    # The numbers of the zstd and snappy formats (magic numbers, header
+    # bits, shifts) are written where they are used, next to the format
+    # they come from, and the conversions between them are bounded by the
+    # formats' field sizes (gosec G115 is excluded below).
+    - mnd
+    # The messages of the errors of corrupt input name what is wrong; the
+    # callers match ErrCorrupt, to which the stream wraps them.
+    - err113
+    # Values from sync.Pool and sync.Map are put there by this package.
+    - forcetypeassert
+    # The tests use the package's unexported state, and run one scenario
+    # from one goroutine.
+    - testpackage
+    - paralleltest
+    - tparallel
+    # The engine interfaces return the codecs of their implementations;
+    # errors come from the engines and the transport as they are.
+    - ireturn
+    - wrapcheck
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        # Checked on its own, as fieldalignment; what remains are
+        # pointer-byte reports, for which fields keep their order of
+        # meaning.
+        - fieldalignment
+    gosec:
+      excludes:
+        - G115
+    exhaustive:
+      default-signifies-exhaustive: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      # Tests keep shared fixtures in package variables, seed a
+      # deterministic generator and run the go tool by name.
+      - path: _test\.go
+        linters:
+          - gochecknoglobals
+      - path: _test\.go
+        linters:
+          - gosec
+        text: "G404|G204"
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
