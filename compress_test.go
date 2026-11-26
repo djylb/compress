@@ -2,6 +2,7 @@ package compress
 
 import (
 	"errors"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ func TestLowMemory(t *testing.T) {
 		limit int64
 		low   bool
 	}{
+		{math.MaxUint64, math.MaxInt64, false},
 		{4 << 30, 2 << 30, false},
 		{0, 0, false}, // unknown memory: normal
 		{850 << 20, 425 << 20, true},
@@ -150,19 +152,16 @@ func TestLimitDefaults(t *testing.T) {
 	for _, c := range []struct {
 		l      Limits
 		idle   time.Duration
-		stall  uint64
 		period time.Duration
 	}{
-		{Limits{}, DefaultIdle, stallGens, DefaultIdle / 2},
-		{Limits{Idle: 2 * time.Second}, 2 * time.Second, stallGens, time.Second},
-		{Limits{Idle: 10 * time.Millisecond}, 10 * time.Millisecond, stallGens, minSweepPeriod},
-		{Limits{Idle: -1}, 0, 60, idleOffRecheck},
+		{Limits{}, DefaultIdle, DefaultIdle / 2},
+		{Limits{Idle: 2 * time.Second}, 2 * time.Second, time.Second},
+		{Limits{Idle: time.Nanosecond}, time.Nanosecond, minSweepPeriod},
+		{Limits{Idle: 10 * time.Millisecond}, 10 * time.Millisecond, minSweepPeriod},
+		{Limits{Idle: -1}, 0, idleOffRecheck},
 	} {
 		if g := idleOf(c.l); g != c.idle {
 			t.Errorf("%+v: idle %v", c.l, g)
-		}
-		if g := stallOf(c.l); g != c.stall {
-			t.Errorf("%+v: stall %d", c.l, g)
 		}
 		if g := SweepPeriod(c.l); g != c.period {
 			t.Errorf("%+v: period %v", c.l, g)
@@ -220,5 +219,12 @@ func TestWrapErrors(t *testing.T) {
 	}
 	if s, err := snappyOnly.Wrap(a, Snappy, nil, Limits{}); err != nil || s == nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNilEngine(t *testing.T) {
+	var engine *fakeZstd
+	if _, err := NewCodecs(false, NewZstd(engine)); err == nil {
+		t.Fatal("nil engine registered")
 	}
 }

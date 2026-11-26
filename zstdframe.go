@@ -96,11 +96,12 @@ func (c *stream) writeZstd(p []byte) (int, error) {
 		return c.writeRaw(p, false)
 	}
 	before := c.out.n
-	if _, err := c.enc.Write(p); err != nil {
-		return 0, err
+	n, err := c.enc.Write(p)
+	if err != nil {
+		return n, err
 	}
 	if err := c.enc.Flush(); err != nil {
-		return 0, err
+		return n, err
 	}
 	c.judge(int64(len(p)), c.out.n-before)
 	if c.raw {
@@ -146,13 +147,22 @@ func (c *stream) writeRaw(p []byte, head bool) (int, error) {
 		w = append(w, p[i:i+n]...)
 		i += n
 		held += n
-		if i == len(p) || len(w)+3+int(win) > len(b) {
-			if _, err := c.out.Write(w); err != nil {
-				return sent, err
-			}
-			sent += held
-			w, held = b[:0], 0
+		if i < len(p) && len(w)+3+int(win) <= len(b) {
+			continue
 		}
+		if written, err := c.out.Write(w); err != nil {
+			if written == len(w) {
+				return sent + held, err
+			}
+			if head {
+				written -= 6
+			}
+			// Before the final (possibly smaller) block all blocks are full.
+			return sent + max(0, written)/(3+int(win))*int(win), err
+		}
+		head = false
+		sent += held
+		w, held = b[:0], 0
 	}
 	return sent, nil
 }
@@ -172,7 +182,10 @@ func (c *stream) writeTiny(p []byte) (int, error) {
 		h := uint32(n)<<3 | 1 // last raw block
 		w = append(w, byte(h), byte(h>>8), byte(h>>16))
 		w = append(w, p[sent:sent+n]...)
-		if _, err := c.out.Write(w); err != nil {
+		if written, err := c.out.Write(w); err != nil {
+			if written == len(w) {
+				sent += n
+			}
 			return sent, err
 		}
 		c.frames++
@@ -206,12 +219,14 @@ type zdec struct {
 }
 
 func (d *zdec) put() {
-	_ = d.Reset(nil)
-	d.pool.Put(d)
+	if d.Reset(nil) == nil {
+		d.pool.Put(d)
+	}
 }
 
 func (x *Codecs) getDecoder(hard uint64, r io.Reader) (*zdec, error) {
 	win := max(min(hard, maxDeclaredWindow), minWindow) // zframe enforces hard exactly
+	win = 1 << bits.Len64(win-1)
 	p := poolOf(&x.zdec, win)
 	d, _ := p.Get().(*zdec)
 	if d == nil {
@@ -223,7 +238,6 @@ func (x *Codecs) getDecoder(hard uint64, r io.Reader) (*zdec, error) {
 	}
 	d.pool = p
 	if err := d.Reset(r); err != nil {
-		p.Put(d)
 		return nil, err
 	}
 	return d, nil
@@ -237,20 +251,24 @@ func (c *stream) readZstd(p []byte) (int, error) {
 		p[0], c.spilt = c.spill, false
 		return 1, nil
 	}
+	if c.probeErr != nil {
+		return 0, c.probeErr
+	}
 	for {
 		if c.dec == nil {
 			if err := c.zf.start(c.recv); err != nil {
-				if errors.Is(err, io.EOF) && c.rframe == 0 {
+				if errors.Is(err, io.EOF) && c.rframe == 0 && !c.zf.skipped {
 					return 0, errors.New("no zstd frame") // the end writes a frame even for no data
 				}
 				return 0, err
 			}
 			d, err := c.x.getDecoder(c.recv, &c.zf)
 			if err != nil {
+				c.rerr = err
+				c.abort(err)
 				return 0, err
 			}
 			c.dec = d
-			c.recvGen.Store(c.x.gen.Load())
 			c.x.trackRecv(c)
 		}
 		n, err := c.dec.Read(p)
@@ -275,11 +293,15 @@ func (c *stream) readZstd(p []byte) (int, error) {
 			// output is used up, so the decoder goes back without
 			// waiting for the next Read (the probe cannot block).
 			var b [1]byte
-			switch m, perr := c.dec.Read(b[:]); {
-			case m == 1:
+			m, perr := c.dec.Read(b[:])
+			if m == 1 {
 				c.spill, c.spilt = b[0], true
-			case errors.Is(perr, io.EOF):
+			}
+			if errors.Is(perr, io.EOF) {
 				c.endDecFrame()
+			} else if perr != nil {
+				c.endDecFrame()
+				c.probeErr = perr
 			}
 		}
 		if n > 0 {
@@ -302,24 +324,25 @@ var errFrame = errors.New("not a zstd frame")
 // so the decoder is returned at the frame's end even when no more data
 // follows, and it enforces the window limit exactly.
 type zframe struct {
-	src  io.Reader
-	err  error
-	hi   int    // hdr[hi:hn] still to serve
-	hn   int    //
-	left int64  // bytes of the current block (or checksum) to pass
-	win  uint64 // the frame's window
-	hdr  [18]byte
-	crc  bool // the frame ends with a checksum
-	last bool // the current block is the last
-	tail bool // the checksum was queued
-	in   bool // inside a frame
+	skipped bool
+	src     io.Reader
+	err     error
+	hi      int    // hdr[hi:hn] still to serve
+	hn      int    //
+	left    int64  // bytes of the current block (or checksum) to pass
+	win     uint64 // the frame's window
+	hdr     [18]byte
+	crc     bool // the frame ends with a checksum
+	last    bool // the current block is the last
+	tail    bool // the checksum was queued
+	in      bool // inside a frame
 }
 
 // start reads the next frame's header, skipping skippable frames, and
 // refuses a window above hard; io.EOF at a clean frame boundary.
 func (z *zframe) start(hard uint64) error {
 	for {
-		*z = zframe{src: z.src}
+		*z = zframe{src: z.src, skipped: z.skipped}
 		if n, err := io.ReadFull(z.src, z.hdr[:4]); err != nil {
 			if n == 0 && err == io.EOF {
 				return io.EOF
@@ -332,9 +355,10 @@ func (z *zframe) start(hard uint64) error {
 				return z.fail(short(err))
 			}
 			skip := int64(binary.LittleEndian.Uint32(z.hdr[:4]))
-			if n, _ := io.CopyN(io.Discard, z.src, skip); n != skip {
-				return z.fail(io.ErrUnexpectedEOF)
+			if err := skipBytes(z.src, skip); err != nil {
+				return z.fail(err)
 			}
+			z.skipped = true
 			continue
 		}
 		if magic != 0xfd2fb528 {
@@ -444,3 +468,5 @@ func (z *zframe) Read(p []byte) (int, error) {
 	z.hi, z.hn = 0, 3
 	return z.Read(p)
 }
+
+func skipBytes(r io.Reader, n int64) error { _, err := io.CopyN(io.Discard, r, n); return short(err) }

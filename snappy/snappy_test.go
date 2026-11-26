@@ -38,3 +38,11 @@ func TestAlgorithm(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A copy with zero offset repeats the previous offset only in the extension.
+func TestRejectRepeatOffset(t *testing.T) {
+	block := []byte{9, 0, 'x', 1, 1, 1, 0}
+	if _, err := (Engine{}).Decode(make([]byte, 9), block); err == nil {
+		t.Fatal("repeat offset accepted")
+	}
+}

@@ -31,10 +31,11 @@ func maskCRC(c uint32) uint32 { return (c>>15 | c<<17) + 0xa282ead8 }
 // a chunk) when an encoder slot is free and the direction compresses,
 // else uncompressed (passthrough). Chunks are independent, so nothing
 // outlives the Write. wmu held.
-func (c *stream) writeSnappy(p []byte) error {
+func (c *stream) writeSnappy(p []byte) (int, error) {
+	sent := 0
 	if c.out.n == 0 {
 		if _, err := c.out.Write(snappyID); err != nil {
-			return err
+			return sent, err
 		}
 	}
 	enc := !c.raw && c.x.acquire(c.lim)
@@ -50,22 +51,26 @@ func (c *stream) writeSnappy(p []byte) error {
 		if enc {
 			e := c.x.snappy.Encode(b[8:], p[:n])
 			if len(e) < n {
-				chunk = snappyChunk(b, 0x00, p[:n], len(e))
+				chunk = snappyChunk(b, 0x00, p[:n], copy(b[8:], e))
 			}
 		}
 		if chunk == nil {
 			chunk = snappyChunk(b, 0x01, p[:n], copy(b[8:], p[:n]))
 		}
-		if _, err := c.out.Write(chunk); err != nil {
-			return err
+		if written, err := c.out.Write(chunk); err != nil {
+			if written == len(chunk) {
+				sent += n
+			}
+			return sent, err
 		}
 		if enc {
 			c.judge(int64(n), int64(len(chunk)))
 			enc = !c.raw
 		}
+		sent += n
 		p = p[n:]
 	}
-	return nil
+	return sent, nil
 }
 
 // snappyChunk completes the chunk whose data (of plain) is b[8:8+n]:
@@ -80,10 +85,11 @@ func snappyChunk(b []byte, typ byte, plain []byte, n int) []byte {
 // snappyDec reads the snappy framing format chunk by chunk, holding a
 // buffer only while a chunk's data is unread.
 type snappyDec struct {
-	x   *Codecs
-	src io.Reader
-	buf *[]byte
-	out []byte // decoded data still to serve
+	identified bool
+	x          *Codecs
+	src        io.Reader
+	buf        *[]byte
+	out        []byte // decoded data still to serve
 }
 
 func (d *snappyDec) release() {
@@ -118,6 +124,9 @@ func (d *snappyDec) next() error {
 		return short(err)
 	}
 	l := int(h[1]) | int(h[2])<<8 | int(h[3])<<16
+	if !d.identified && h[0] != 0xff {
+		return errors.New("snappy: missing stream identifier")
+	}
 	switch typ := h[0]; {
 	case typ == 0xff:
 		var id [6]byte
@@ -130,31 +139,33 @@ func (d *snappyDec) next() error {
 		if string(id[:]) != "sNaPpY" {
 			return errors.New("snappy: bad stream identifier")
 		}
+		d.identified = true
 		return nil
 	case typ >= 0x80: // skippable
-		if n, _ := io.CopyN(io.Discard, d.src, int64(l)); n != int64(l) {
-			return io.ErrUnexpectedEOF
-		}
-		return nil
+		return skipBytes(d.src, int64(l))
 	case typ > 0x01:
 		return errors.New("snappy: reserved chunk type")
-	case l < 4 || l-4 > d.x.snappy.MaxEncodedLen(snappyBlock):
+	// A tag emits at least one byte. Even a one-byte literal uses at most
+	// five tag/length bytes plus its data. Allow a full varint preamble.
+	case l > 4+binary.MaxVarintLen64+6*snappyBlock || l < 4 || (typ == 1 && l-4 > snappyBlock):
 		return errors.New("snappy: bad chunk length")
 	}
 	d.buf = d.x.getBuf()
 	b := *d.buf
-	body := b[len(b)-l:] // read at the end, decode to the front
+	var body []byte
+	if l > len(b)-snappyBlock {
+		body = make([]byte, l)
+	} else {
+		body = b[len(b)-l:]
+	} // read at the end, decode to the front
 	if _, err := io.ReadFull(d.src, body); err != nil {
 		return short(err)
 	}
 	sum, data := binary.LittleEndian.Uint32(body), body[4:]
 	if h[0] == 0x01 {
-		if len(data) > snappyBlock {
-			return errors.New("snappy: chunk too large")
-		}
 		d.out = data
 	} else {
-		if n, err := d.x.snappy.DecodedLen(data); err != nil || n > snappyBlock || n > len(b)-l {
+		if n, err := d.x.snappy.DecodedLen(data); err != nil || n > snappyBlock {
 			return errors.New("snappy: bad block")
 		}
 		out, err := d.x.snappy.Decode(b[:snappyBlock], data)

@@ -1,9 +1,11 @@
 package zstd
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	kz "github.com/klauspost/compress/zstd"
 )
@@ -19,8 +21,12 @@ const FileWindow = 8 << 20
 
 // EncodeFile is b as one zstd frame (content size and checksum in it).
 func EncodeFile(b []byte) []byte {
+	if len(b) == 0 {
+		// Single segment, zero content size, last empty raw block and the low 32 bits of XXH64(empty).
+		return []byte{0x28, 0xb5, 0x2f, 0xfd, 0x24, 0, 1, 0, 0, 0x99, 0xe9, 0xd8, 0x51}
+	}
 	e, err := kz.NewWriter(nil, kz.WithEncoderLevel(kz.SpeedBetterCompression), kz.WithEncoderConcurrency(1),
-		kz.WithWindowSize(FileWindow), kz.WithEncoderCRC(true))
+		kz.WithWindowSize(FileWindow), kz.WithEncoderCRC(true), kz.WithSingleSegment(len(b) <= FileWindow))
 	if err != nil {
 		panic(err) // the options are constant and valid
 	}
@@ -37,16 +43,25 @@ var ErrFileTooLarge = errors.New("zstd: decoded file too large")
 func DecodeFile(r io.Reader, limit int64) ([]byte, error) {
 	// The memory bound is only a guard for the decoder (it is also its
 	// smallest window): the content bound is checked on what is read.
-	d, err := kz.NewReader(r, kz.WithDecoderConcurrency(1), kz.WithDecoderMaxWindow(FileWindow),
-		kz.WithDecoderMaxMemory(uint64(max(limit, kz.MinWindowSize))))
+	br := bufio.NewReader(r)
+	if _, err := br.Peek(1); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	d, err := kz.NewReader(br, kz.WithDecoderConcurrency(1), kz.WithDecoderMaxWindow(FileWindow),
+		kz.WithDecoderMaxMemory(FileWindow))
 	if err != nil {
 		return nil, err
 	}
 	defer d.Close()
-	b, err := io.ReadAll(io.LimitReader(d, limit+1))
+	var content io.Reader = d
+	if limit < math.MaxInt64 {
+		content = io.LimitReader(d, limit+1)
+	}
+	b, err := io.ReadAll(content)
 	switch {
-	case errors.Is(err, kz.ErrDecoderSizeExceeded):
-		return nil, ErrFileTooLarge
 	case err != nil:
 		return nil, fmt.Errorf("zstd: %w", err)
 	case int64(len(b)) > limit:

@@ -32,21 +32,23 @@
 // A zstd frame stays open while its stream is active. After Limits.Idle
 // without writes the frame is ended and its encoder returned to the pool
 // (the application calls Codecs.Sweep once per SweepPeriod, one loop for all
-// streams), and the receiver returns its decoder at the frame end. Idle
-// streams so hold no codec memory. snappy holds nothing between writes at
-// all. At most Limits.Streams frames hold an encoder at once; the others
-// send passthrough frames (stored blocks, a few bytes of overhead per
-// block). A receiver bounds the window of the frames it accepts
-// (Codecs.DeclaredWindow, declared to the peer, which bounds its frames
+// streams), and the receiver returns its decoder when it consumes the frame
+// end. A snappy sender returns its chunk buffer after each write. A receiver
+// keeps a partially read chunk until it delivers the remaining bytes or the
+// stream is closed or cancelled. At most Limits.Streams frames hold an
+// encoder at once. The others send passthrough frames (stored blocks, a few
+// bytes of overhead per block). A receiver bounds the window of the frames
+// it accepts (Codecs.DeclaredWindow, declared to the peer, which bounds its frames
 // with Limits.PeerWindow), the compression ratio of what it decodes
 // (Limits.MaxRatio), and the time an open received frame may go without new
-// bytes while its reader waits, so a peer cannot pin a decoder. LowMemory
+// bytes while its reader waits when idle ends are enabled. LowMemory
 // and MemLimit suggest settings for a small machine: the lean algorithm
 // (snappy) first, a small encoder count and a 64 KiB declared window.
 //
 // # Passthrough
 //
-// A direction whose first 64 KiB through the encoder do not compress (at
+// A direction whose complete writes (snappy chunks) through the first
+// 64 KiB boundary do not compress (at
 // least 95% of the input) turns passthrough for good: already compressed or
 // encrypted data costs no more CPU, and about 3 bytes per block on the
 // wire. A direction that finds no free encoder slot sends passthrough

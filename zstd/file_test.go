@@ -3,6 +3,7 @@ package zstd
 import (
 	"bytes"
 	"errors"
+	"math"
 	"testing"
 
 	kz "github.com/klauspost/compress/zstd"
@@ -50,5 +51,30 @@ func TestFileEdges(t *testing.T) {
 	}
 	if _, err := DecodeFile(bytes.NewReader([]byte("not zstd at all")), 100); err == nil {
 		t.Fatal("garbage taken")
+	}
+}
+
+func TestFileBounds(t *testing.T) {
+	// Raw block containing one byte in a frame with a 64 KiB window.
+	frame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0x30, 9, 0, 0, 'x'}
+	for _, limit := range []int64{1, math.MaxInt64} {
+		got, err := DecodeFile(bytes.NewReader(frame), limit)
+		if string(got) != "x" || err != nil {
+			t.Fatalf("limit %d: %q %v", limit, got, err)
+		}
+	}
+	if _, err := DecodeFile(bytes.NewReader(frame), 0); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatal(err)
+	}
+	for _, wire := range [][]byte{nil, []byte("bad")} {
+		if _, err := DecodeFile(bytes.NewReader(wire), math.MaxInt64); err == nil {
+			t.Fatal("invalid input accepted")
+		}
+	}
+	for _, plain := range [][]byte{nil, []byte("x")} {
+		var h kz.Header
+		if err := h.Decode(EncodeFile(plain)); err != nil || !h.HasFCS || h.FrameContentSize != uint64(len(plain)) || !h.HasCheckSum {
+			t.Fatalf("header: %+v %v", h, err)
+		}
 	}
 }

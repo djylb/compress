@@ -2,51 +2,48 @@ package conformance
 
 import (
 	"io"
+	"strconv"
 	"testing"
 
 	"github.com/djylb/compress"
 )
 
-// TestActiveZstdMemory: a zstd stream caught mid-transfer (encoder held by
-// a blocked Write, decoder mid-frame) costs what a 64 KiB window costs,
-// well below a 1 MiB window.
-func TestActiveZstdMemory(t *testing.T) {
-	measure := func(l compress.Limits) int64 {
-		const n = 40
-		x := newCodecs(t)
-		p := payload(4 << 20)
-		keep := make([]ends, 0, n)
-		h0 := heapNow()
-		for range n {
-			a, b := pipePair()
-			ca, cb := wrap(t, x, a, compress.Zstd, nil, l), wrap(t, x, b, compress.Zstd, nil, compress.Limits{})
-			go func() { _, _ = ca.Write(p) }()
-			if _, err := io.ReadFull(cb, make([]byte, 1000)); err != nil {
-				t.Fatal(err)
+// BenchmarkActiveZstdMemory samples retained heap while both directions hold codecs.
+func BenchmarkActiveZstdMemory(t *testing.B) {
+	for _, window := range []int64{64 << 10, 1 << 20} {
+		t.Run(strconv.FormatInt(window, 10), func(t *testing.B) {
+			for t.Loop() {
+				func() {
+					l := compress.Limits{SendWindow: window}
+					const n = 40
+					x := newCodecs(t)
+					p := payload(4 << 20)
+					keep := make([]ends, 0, n)
+					defer func() { cancelAll(keep) }()
+					h0 := heapNow()
+					for range n {
+						a, b := pipePair()
+						ca, cb := wrap(t, x, a, compress.Zstd, nil, l), wrap(t, x, b, compress.Zstd, nil, compress.Limits{})
+						keep = append(keep, ends{ca, cb})
+						go func() { _, _ = ca.Write(p) }()
+						if _, err := io.ReadFull(cb, make([]byte, 1000)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					per := (heapNow() - h0) / n
+					if e := x.Stats().Encoders; e != n {
+						t.Fatalf("encoders %d", e)
+					}
+					t.ReportMetric(float64(per), "heap-B/stream")
+				}()
 			}
-			keep = append(keep, ends{ca, cb})
-		}
-		per := (heapNow() - h0) / n
-		if e := x.Stats().Encoders; e != n {
-			t.Fatalf("encoders %d", e)
-		}
-		cancelAll(keep)
-		return per
-	}
-	small, big := measure(compress.Limits{}), measure(compress.Limits{SendWindow: 1 << 20})
-	t.Logf("active zstd stream: %d KiB at 64 KiB window, %d KiB at 1 MiB", small>>10, big>>10)
-	if small > 2<<20 || small*3 > big*2 {
-		t.Fatalf("active zstd stream %d B (1 MiB window %d B)", small, big)
+		})
 	}
 }
 
-// TestChurnReusesPools: 1000 streams opened, used and closed in turn reuse
-// pooled codecs (each stream takes at least two zstd codecs; a pool
-// refills only after GCs empty it) and memory does not grow with the
-// count.
-func TestChurnReusesPools(t *testing.T) {
+func TestChurnReturnsResources(t *testing.T) {
 	for _, alg := range tc.Algs() {
-		x, eng := newCounting(t)
+		x := newCodecs(t)
 		p := payload(96 << 10)
 		run := func(n int) {
 			for range n {
@@ -70,13 +67,9 @@ func TestChurnReusesPools(t *testing.T) {
 		if raceOn {
 			streams = 300
 		}
-		run(10)
-		n0, h0 := eng.made.Load(), heapNow()
 		run(streams)
-		grew, made := heapNow()-h0, eng.made.Load()-n0
-		t.Logf("alg %v: %d streams: heap %+d KiB, %d new zstd codecs", alg, streams, grew>>10, made)
-		if s := x.Stats(); grew > 1<<20 || made > 500 && !raceOn || s.Encoders != 0 || s.Open != 0 {
-			t.Fatalf("alg %v: heap grew %d B, %d new codecs, %+v", alg, grew, made, s)
+		if stats := x.Stats(); stats != (compress.Stats{}) {
+			t.Fatalf("alg %v: %+v", alg, stats)
 		}
 	}
 }

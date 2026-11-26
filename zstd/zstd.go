@@ -1,5 +1,4 @@
-// Package zstd is the zstd engine of github.com/djylb/compress, built on
-// github.com/klauspost/compress/zstd, and the whole-file zstd helpers.
+// Package zstd provides the zstd stream engine and whole-file codecs.
 package zstd
 
 import (
@@ -26,7 +25,7 @@ func (Engine) NewEncoder(window uint64) (compress.ZstdEncoder, error) {
 // NewDecoder returns a stream decoder refusing windows above maxWindow.
 func (Engine) NewDecoder(maxWindow uint64) (compress.ZstdDecoder, error) {
 	d, err := kz.NewReader(nil, kz.WithDecoderConcurrency(1), kz.WithDecoderLowmem(true),
-		kz.WithDecoderMaxWindow(maxWindow))
+		kz.WithDecoderMaxWindow(maxWindow), kz.WithDecodeBuffersBelow(0))
 	if err != nil {
 		return nil, err
 	}

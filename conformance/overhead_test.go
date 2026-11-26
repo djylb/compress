@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"strconv"
 	"testing"
 	"time"
 
@@ -104,25 +105,26 @@ type sink struct {
 func (s *sink) Write(p []byte) (int, error) { return s.buf.Write(p) }
 func (s *sink) CloseWrite() error           { return nil }
 
-// TestSmallWriteCPU logs the encoding time of small writes next to
-// streaming + Flush, both into memory (the reference has no stream
-// wrapper; the gap is the wrapper's per-write work).
-func TestSmallWriteCPU(t *testing.T) {
-	if raceOn {
-		t.Skip("timings under the race detector tell nothing")
-	}
-	data := jsonish(4 << 20)
-	for _, ws := range []int{1, 80, 256, 4096} {
-		d := data[:min(len(data), ws*20000)]
-		s := &sink{}
-		c := wrap(t, tc, s, compress.Zstd, nil, compress.Limits{})
-		t0 := time.Now()
-		for i := 0; i < len(d); i += ws {
-			_, _ = c.Write(d[i:min(i+ws, len(d))])
-		}
-		el := time.Since(t0)
-		_ = c.CloseWrite()
-		ref, refEl := streamingFlush(d, ws)
-		t.Logf("%5d B writes: %d -> %d in %v; streaming+flush %d in %v (%.2f×)", ws, len(d), s.buf.Len(), el, ref, refEl, float64(el)/float64(refEl))
+// BenchmarkSmallWriteCPU measures flushed writes without transport latency.
+func BenchmarkSmallWriteCPU(b *testing.B) {
+	data := jsonish(4096)
+	for _, size := range []int{1, 80, 256, 4096} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			s := &sink{}
+			c, err := tc.Wrap(s, compress.Zstd, nil, compress.Limits{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(size))
+			for b.Loop() {
+				s.buf.Reset()
+				if _, err := c.Write(data[:size]); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := c.CloseWrite(); err != nil {
+				b.Fatal(err)
+			}
+		})
 	}
 }

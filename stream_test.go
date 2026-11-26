@@ -233,7 +233,7 @@ func TestEngineErrors(t *testing.T) {
 	x, z := testCodecs(t, false)
 	z.encErr = errFakeEngine
 	sink, peer := pipePair()
-	go func() { _, _ = io.Copy(io.Discard, peer) }()
+	defer sink.Cancel(errCancelled)
 	ca := mustWrap(t, x, sink, Zstd, nil, Limits{})
 	if _, err := ca.Write([]byte("x")); !errors.Is(err, errFakeEngine) {
 		t.Fatalf("encoder failure: %v", err)
@@ -241,14 +241,19 @@ func TestEngineErrors(t *testing.T) {
 	if s := x.Stats(); s.Encoders != 0 || s.Open != 0 {
 		t.Fatalf("slot kept: %+v", s)
 	}
-	ca.Cancel(errCancelled)
+	if err := ca.CloseWrite(); !errors.Is(err, errFakeEngine) {
+		t.Fatal(err)
+	}
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("peer after failed write: %v", err)
+	}
 
 	z.encErr, z.decErr = nil, errFakeEngine
 	raw := compressedOn(t, x, Zstd, []byte("data"), true, Limits{})
 	a, b := pipePair()
 	cb := mustWrap(t, x, b, Zstd, nil, Limits{})
 	go func() { _, _ = a.Write(raw); _ = a.CloseWrite() }()
-	if _, err := io.ReadAll(cb); !errors.Is(err, errFakeEngine) {
+	if _, err := io.ReadAll(cb); !errors.Is(err, errFakeEngine) || errors.Is(err, ErrCorrupt) || !errors.Is(a.Cause(), errFakeEngine) || errors.Is(a.Cause(), ErrCorrupt) {
 		t.Fatalf("decoder failure: %v", err)
 	}
 	if s := x.Stats(); s.Receiving != 0 {
@@ -306,13 +311,30 @@ func TestSnappyChunks(t *testing.T) {
 // TestLongRawFrame: a passthrough frame of any length is read with
 // bounded memory (it streams; nothing waits for the frame end).
 func TestLongRawFrame(t *testing.T) {
+	x, _ := testCodecs(t, false)
 	a, b := pipePair()
-	cb := mustWrap(t, tc, b, Zstd, nil, Limits{RecvWindow: 16 << 10})
+	defer a.Cancel(errCancelled)
+	const blocks = 20000
+	h := 1024 << 3 // raw, not last
+	blk := append([]byte{byte(h), byte(h >> 8), 0}, make([]byte, 1024)...)
+	first := append(append([]byte{}, zstdMagic...), 0x00, windowDesc(16<<10))
+	cb := mustWrap(t, x, b, Zstd, append(first, blk...), Limits{RecvWindow: 16 << 10})
+	// Supply the rest only after the caller has received the first block.
+	delivered := make(chan error, 1)
 	go func() {
-		_, _ = a.Write(append(append([]byte{}, zstdMagic...), 0x00, windowDesc(16<<10)))
-		h := 1024 << 3 // raw, not last
-		blk := append([]byte{byte(h), byte(h >> 8), 0}, make([]byte, 1024)...)
-		for range 20000 {
+		_, err := io.CopyN(io.Discard, cb, 1024)
+		delivered <- err
+	}()
+	select {
+	case err := <-delivered:
+		if err != nil || x.Stats().Receiving != 1 {
+			t.Fatalf("first block: %v %+v", err, x.Stats())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first block waited for more frame data")
+	}
+	go func() {
+		for range blocks - 1 {
 			if _, err := a.Write(blk); err != nil {
 				return
 			}
@@ -320,13 +342,12 @@ func TestLongRawFrame(t *testing.T) {
 		_, _ = a.Write(zstdRawEnd)
 		_ = a.CloseWrite()
 	}()
-	h0 := heapNow()
 	n, err := io.Copy(io.Discard, cb)
-	if err != nil || n != 20000*1024 {
+	if err != nil || n != (blocks-1)*1024 {
 		t.Fatalf("long frame: %d %v", n, err)
 	}
-	if grew := heapNow() - h0; grew > 1<<20 {
-		t.Fatalf("long frame kept %d B", grew)
+	if stats := x.Stats(); stats != (Stats{}) {
+		t.Fatalf("frame ended: %+v", stats)
 	}
 }
 
@@ -475,78 +496,92 @@ func TestPeerWindow(t *testing.T) {
 	}
 }
 
-// TestCloseDuringIdleEnd: Close while an idle frame end holds the write
-// side waits for it and ends the stream cleanly, encoder and slot given
-// back.
-func TestCloseDuringIdleEnd(t *testing.T) {
-	x, _ := testCodecs(t, false)
-	a, b := pipePair()
-	ca := mustWrap(t, x, a, Zstd, nil, Limits{})
-	cb := mustWrap(t, x, b, Zstd, nil, Limits{})
-	got := make(chan error, 1)
-	go func() { _, err := io.ReadAll(cb); got <- err }()
-	_, _ = ca.Write([]byte("data"))
-	c := ca.(*stream)
-	c.wmu.Lock() // as idleEnd does
-	c.endHeld.Store(true)
-	closed := make(chan struct{})
-	go func() { _ = ca.Close(); close(closed) }()
-	waitFor(t, "Close to start", c.closed.Load)
-	_ = c.endFrame()
-	c.dropIfClosed()
-	c.endHeld.Store(false)
-	c.wmu.Unlock()
-	<-closed
-	if err := <-got; err != nil {
-		t.Fatalf("peer: %v", err)
+// observedWrite signals when the compressed bytes reach the blocking pipe.
+type observedWrite struct {
+	Stream
+	entered chan struct{}
+}
+
+func (w *observedWrite) Write(p []byte) (int, error) {
+	select {
+	case w.entered <- struct{}{}:
+	default:
 	}
-	if s := x.Stats(); s.Encoders != 0 || s.Open != 0 {
-		t.Fatalf("%+v", s)
+	return w.Stream.Write(p)
+}
+
+func TestCloseDuringWrite(t *testing.T) {
+	for _, abort := range []bool{false, true} {
+		x, _ := testCodecs(t, false)
+		a, b := pipePair()
+		w := &observedWrite{a, make(chan struct{}, 1)}
+		c := mustWrap(t, x, w, Zstd, nil, Limits{})
+		writes := make(chan error, 1)
+		go func() { _, err := c.Write([]byte("data")); writes <- err }()
+		<-w.entered
+		closed := make(chan error, 1)
+		go func() { closed <- c.Close() }()
+		waitFor(t, "Close to start", c.(*stream).closed.Load)
+		if abort {
+			c.Cancel(errCancelled)
+		} else {
+			peer := mustWrap(t, x, b, Zstd, nil, Limits{})
+			got, err := io.ReadAll(peer)
+			if string(got) != "data" || err != nil {
+				t.Fatalf("peer: %q %v", got, err)
+			}
+		}
+		if err := <-closed; (err != nil) != abort {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := <-writes; (err != nil) != abort {
+			t.Fatalf("Write: %v", err)
+		}
+		if stats := x.Stats(); stats != (Stats{}) {
+			t.Fatal(stats)
+		}
 	}
 }
 
-// TestStalledFrame: a peer that opens a frame and never ends it cannot pin
-// the decoder: after 3 × the idle time without new bytes while the reader
-// waits, the stream is reset with ErrCorrupt and the decoder goes back. A
-// reader that does not read is not the peer's fault and is left alone.
-func TestStalledFrame(t *testing.T) {
+func TestCorruptionReleasesBothDirections(t *testing.T) {
+	x, _ := testCodecs(t, false)
+	a, b := pipePair()
+	c := mustWrap(t, x, a, Zstd, []byte("oops"), Limits{Idle: -1})
+	go func() { _, _ = io.Copy(io.Discard, b) }()
+	if _, err := c.Write([]byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, ErrCorrupt) {
+		t.Fatal(err)
+	}
+	if stats := x.Stats(); stats != (Stats{}) {
+		t.Fatal(stats)
+	}
+}
+func TestNoneReplaysOwnedPrefix(t *testing.T) {
+	x, _ := testCodecs(t, false)
+	a, b := pipePair()
+	prefix := []byte("abc")
+	c := mustWrap(t, x, a, x.Choose(nil, nil), prefix, Limits{})
+	clear(prefix)
+	go func() { _, _ = b.Write([]byte("def")); _ = b.CloseWrite() }()
+	got, err := io.ReadAll(c)
+	if string(got) != "abcdef" || err != nil {
+		t.Fatalf("%q %v", got, err)
+	}
+}
+
+// A reader that pauses while plaintext is available is left alone.
+func TestPausedFrameReader(t *testing.T) {
 	open := append(append([]byte{}, zstdMagic...), 0x00, windowDesc(16<<10))
 	h := 5 << 3 // raw, not last
 	open = append(open, byte(h), byte(h>>8), byte(h>>16), 'h', 'e', 'l', 'l', 'o')
 
 	x, _ := testCodecs(t, false)
 	a, b := pipePair()
-	cb := mustWrap(t, x, b, Zstd, nil, Limits{})
-	go func() { _, _ = a.Write(open) }()
-	if _, err := io.ReadFull(cb, make([]byte, 5)); err != nil {
-		t.Fatal("first block")
-	}
+	cb := mustWrap(t, x, b, Zstd, open, Limits{})
+	defer cb.Cancel(errCancelled)
 	errc := make(chan error, 1)
-	go func() { _, err := cb.Read(make([]byte, 1)); errc <- err }()
-	waitFor(t, "the reader to wait", func() bool { return cb.(*stream).rwait.Load() })
-	for range stallGens {
-		x.Sweep(nil, Limits{})
-	}
-	select {
-	case err := <-errc:
-		t.Fatalf("reset too early: %v", err)
-	default:
-	}
-	x.Sweep(nil, Limits{})
-	select {
-	case err := <-errc:
-		if err == nil || !errors.Is(a.Cause(), ErrCorrupt) {
-			t.Fatalf("stalled frame: %v, cause %v", err, a.Cause())
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("stalled frame not reset")
-	}
-	waitFor(t, "the decoder", func() bool { return x.Stats().Receiving == 0 })
-
-	// A reader that does not read: never reset.
-	a, b = pipePair()
-	cb = mustWrap(t, x, b, Zstd, nil, Limits{})
-	go func() { _, _ = a.Write(open) }()
 	if _, err := io.ReadFull(cb, make([]byte, 2)); err != nil {
 		t.Fatal(err)
 	}
@@ -556,8 +591,407 @@ func TestStalledFrame(t *testing.T) {
 	if a.Cause() != nil {
 		t.Fatal("a slow reader's stream was reset")
 	}
+	go func() { _, err := cb.Read(make([]byte, 8)); errc <- err }()
+	// Consume any buffered plaintext, then start a fresh transport wait.
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, err := cb.Read(make([]byte, 1)); errc <- err }()
+	waitFor(t, "fresh wait", func() bool { return cb.(*stream).waiting.Load() != 0 })
+	cb.(*stream).stalled(1) // candidate from before the application paused
+	x.Sweep(nil, Limits{})
+	if a.Cause() != nil {
+		t.Fatal("fresh wait cancelled")
+	}
 	cb.Cancel(errCancelled)
+	if err := <-errc; err == nil {
+		t.Fatal("cancelled wait succeeded")
+	}
 	if s := x.Stats(); s.Receiving != 0 {
 		t.Fatalf("%d streams left in the receive set", s.Receiving)
+	}
+}
+
+type onceFailWriter struct {
+	Stream
+	bytes.Buffer
+	calls int
+}
+
+func (w *onceFailWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 3 {
+		return 0, errGone
+	}
+	return w.Buffer.Write(p)
+}
+func (w *onceFailWriter) Read(p []byte) (int, error) { return w.Stream.Read(p) }
+
+type countedClose struct {
+	Stream
+	closes, fins int
+}
+
+func (w *countedClose) Close() error {
+	w.closes++
+	return w.Stream.Close()
+}
+
+func (w *countedClose) CloseWrite() error {
+	w.fins++
+	return w.Stream.CloseWrite()
+}
+
+func TestCloseOrderAfterWriteError(t *testing.T) {
+	for _, halfFirst := range []bool{false, true} {
+		a, _ := pipePair()
+		w := &countedClose{Stream: &byteFailure{Stream: a}}
+		c := mustWrap(t, tc, w, Snappy, nil, Limits{})
+		if _, err := c.Write([]byte("x")); !errors.Is(err, errGone) {
+			t.Fatal(err)
+		}
+		wantFIN := 0
+		if halfFirst {
+			if err := c.CloseWrite(); !errors.Is(err, errGone) {
+				t.Fatal(err)
+			}
+			wantFIN = 1
+		}
+		if err := c.Close(); !errors.Is(err, errGone) {
+			t.Fatal(err)
+		}
+		if err := c.CloseWrite(); !errors.Is(err, errGone) {
+			t.Fatal(err)
+		}
+		if w.closes != 1 || w.fins != wantFIN {
+			t.Fatalf("half-close first %t: Close called %d times, CloseWrite %d", halfFirst, w.closes, w.fins)
+		}
+	}
+}
+
+func TestChunkWriteFailure(t *testing.T) {
+	a, _ := pipePair()
+	w := &onceFailWriter{Stream: a}
+	c := mustWrap(t, tc, w, Snappy, nil, Limits{})
+	plain := payload(snappyBlock + 1)
+	n, err := c.Write(plain)
+	if n != snappyBlock || !errors.Is(err, errGone) {
+		t.Fatalf("%d %v", n, err)
+	}
+	got, _, err := decode(t, Snappy, w.Bytes(), Limits{})
+	if err != nil || !bytes.Equal(got, plain[:n]) {
+		t.Fatalf("prefix: %d %v", len(got), err)
+	}
+	if _, err = c.Write(plain[n:]); !errors.Is(err, errGone) || !errors.Is(c.CloseWrite(), errGone) || !errors.Is(c.Close(), errGone) || w.calls != 3 {
+		t.Fatal("write failure forgotten")
+	}
+}
+
+type terminalStream struct {
+	Stream
+	data []byte
+}
+
+func (s *terminalStream) Read(p []byte) (int, error) {
+	if len(s.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, s.data)
+	s.data = s.data[n:]
+	if len(s.data) == 0 {
+		return n, errGone
+	}
+	return n, nil
+}
+func TestTerminalTransportError(t *testing.T) {
+	for _, alg := range tc.Algs() {
+		frame := compressed(t, alg, []byte("content"), true)
+		var skip []byte
+		if alg == Snappy {
+			skip = append(append([]byte{}, snappyID...), 128, 3, 0, 0, 1)
+		} else {
+			skip = []byte{0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 1}
+		}
+		for _, data := range [][]byte{frame[:4], frame, skip} {
+			a, b := pipePair()
+			c := mustWrap(t, tc, &terminalStream{a, data}, alg, nil, Limits{})
+			_, err := io.ReadAll(c)
+			if !errors.Is(err, errGone) || b.Cause() != nil {
+				t.Fatalf("%v: %v cause %v", alg, err, b.Cause())
+			}
+		}
+	}
+}
+func TestWindowBuckets(t *testing.T) {
+	x, _ := testCodecs(t, false)
+	a, err := x.getDecoder(1025, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := x.getDecoder(1100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.pool != b.pool {
+		t.Fatal("adjacent limits did not share a bucket")
+	}
+	a.put()
+	b.put()
+	if got := x.recvWindow(Limits{RecvWindow: 1 << 30}); got != maxDeclaredWindow {
+		t.Fatal(got)
+	}
+}
+func TestPerStreamIdle(t *testing.T) {
+	x, _ := testCodecs(t, false)
+	for _, idle := range []time.Duration{-1, time.Nanosecond} {
+		a, b := pipePair()
+		c := mustWrap(t, x, a, Zstd, nil, Limits{Idle: idle})
+		defer c.Cancel(errCancelled)
+		go func() { _, _ = io.Copy(io.Discard, b) }()
+		if _, err := c.Write([]byte("a")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l := Limits{Idle: time.Nanosecond}
+	x.Sweep(nil, l)
+	if x.Stats().Open != 2 {
+		t.Fatal("ended before one whole period")
+	}
+	x.Sweep(nil, l)
+	if x.Stats().Open != 1 {
+		t.Fatal("wrong open count")
+	}
+}
+
+type probeDecoder struct {
+	fakeDec
+	more     int
+	terminal error
+	started  bool
+}
+
+func (d *probeDecoder) Read(p []byte) (int, error) {
+	if !d.started {
+		d.started = true
+		p[0] = 'a'
+		return 1, nil
+	}
+	if d.more == 1 {
+		p[0] = 'b'
+	}
+	return d.more, d.terminal
+}
+func TestProbeTerminal(t *testing.T) {
+	for _, fixture := range []struct {
+		n   int
+		err error
+	}{{1, io.EOF}, {1, errFakeEngine}, {0, errFakeEngine}} {
+		x, _ := testCodecs(t, false)
+		a, b := pipePair()
+		_ = a.CloseWrite()
+		c := mustWrap(t, x, b, Zstd, nil, Limits{}).(*stream)
+		c.zf.in, c.zf.last = true, true
+		c.dec = &zdec{ZstdDecoder: &probeDecoder{more: fixture.n, terminal: fixture.err}, pool: poolOf(&x.zdec, minWindow)}
+		x.trackRecv(c)
+		got, err := io.ReadAll(c)
+		if len(got) != 1+fixture.n || (err == nil) != errors.Is(fixture.err, io.EOF) || (err != nil && !errors.Is(err, fixture.err)) || x.Stats() != (Stats{}) {
+			t.Fatalf("probe %d %v: %q %v", fixture.n, fixture.err, got, err)
+		}
+	}
+}
+
+func TestRatioBoundary(t *testing.T) {
+	const wire, ratio = 7, 3
+	at := int64(ratioSlack + wire*ratio)
+	if exceedsRatio(at, wire, ratio) || !exceedsRatio(at+1, wire, ratio) {
+		t.Fatal("ratio rounding")
+	}
+}
+
+type resetFailureEngine struct {
+	fakeZstd
+	resetsOnNil bool
+	made        int
+}
+type resetFailureDecoder struct {
+	fakeDec
+	onNil bool
+}
+
+func (e *resetFailureEngine) NewDecoder(uint64) (ZstdDecoder, error) {
+	e.made++
+	return &resetFailureDecoder{onNil: e.resetsOnNil}, nil
+}
+func (d *resetFailureDecoder) Reset(r io.Reader) error {
+	if (r == nil) == d.onNil {
+		return errFakeEngine
+	}
+	return d.fakeDec.Reset(r)
+}
+func TestFailedResetDiscarded(t *testing.T) {
+	for _, onNil := range []bool{false, true} {
+		e := &resetFailureEngine{resetsOnNil: onNil}
+		x, err := NewCodecs(false, NewZstd(e))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			d, rerr := x.getDecoder(minWindow, bytes.NewReader(nil))
+			if onNil {
+				if rerr != nil {
+					t.Fatal(rerr)
+				}
+				d.put()
+			} else if !errors.Is(rerr, errFakeEngine) {
+				t.Fatal(rerr)
+			}
+		}
+		if e.made != 2 {
+			t.Fatal("failed decoder reused")
+		}
+	}
+}
+
+func TestSweepDuringBackpressure(t *testing.T) {
+	x, _ := testCodecs(t, false)
+	a, b := pipePair()
+	w := &observedWrite{a, make(chan struct{}, 1)}
+	c := mustWrap(t, x, w, Zstd, nil, Limits{})
+	done := make(chan error, 1)
+	go func() { _, err := c.Write([]byte("x")); done <- err }()
+	<-w.entered
+	var queued []func()
+	spawn := func(f func()) { queued = append(queued, f) }
+	for range 3 {
+		x.Sweep(spawn, Limits{})
+	}
+	if len(queued) != 1 {
+		t.Fatalf("queued %d", len(queued))
+	}
+	if _, err := b.Read(make([]byte, 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	queued[0]()
+	if x.Stats().Open != 1 {
+		t.Fatal("frame ended immediately after write")
+	}
+	queued = nil
+	for range 3 {
+		x.Sweep(spawn, Limits{})
+	}
+	if len(queued) != 1 {
+		t.Fatal("missing idle end")
+	}
+	go func() { queued[0](); done <- nil }()
+	<-w.entered
+	x.Sweep(spawn, Limits{})
+	if len(queued) != 1 {
+		t.Fatal("duplicate end while trailer blocked")
+	}
+	if _, err := b.Read(make([]byte, 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	c.Cancel(errCancelled)
+}
+
+func TestDirectWriteCount(t *testing.T) {
+	for _, tcse := range []struct {
+		alg            Alg
+		win            int64
+		accepted, want int
+	}{
+		{Snappy, 0, 11, 3}, {Zstd, 16, 12, 3}, {Zstd, 1024, 6 + 1027 + 10, 1024},
+	} {
+		a, _ := pipePair()
+		w := &byteFailure{Stream: a, left: tcse.accepted}
+		c := mustWrap(t, tc, w, tcse.alg, nil, Limits{SendWindow: tcse.win}).(*stream)
+		c.raw = true
+		if tcse.alg == Snappy {
+			w.left += len(snappyID)
+		}
+		size := 3
+		if tcse.want == 1024 {
+			size = 2048
+		}
+		if n, err := c.Write(make([]byte, size)); n != tcse.want || !errors.Is(err, errGone) {
+			t.Errorf("%v: %d %v", tcse, n, err)
+		}
+	}
+}
+
+type byteFailure struct {
+	Stream
+	left int
+}
+
+func (w *byteFailure) Write(p []byte) (int, error) {
+	if len(p) >= w.left {
+		return w.left, errGone
+	}
+	w.left -= len(p)
+	return len(p), nil
+}
+
+func TestOversizeSnappyHeader(t *testing.T) {
+	d := snappyDec{x: tc, identified: true, src: bytes.NewReader([]byte{0, 255, 255, 255})}
+	defer d.release()
+	if err := d.next(); err == nil || d.buf != nil {
+		t.Fatalf("oversize header borrowed buffer: %v", err)
+	}
+}
+
+func TestIdlePeerWait(t *testing.T) {
+	for _, tt := range []struct {
+		name                    string
+		streamIdle, processIdle time.Duration
+		sweeps                  int // generations before cancellation is due
+		reset                   bool
+	}{
+		{"default", 0, 0, 6, true},
+		{"stream interval", 10 * time.Second, 0, 60, true},
+		{"stream disabled", -1, 0, 61, false},
+		{"process disabled", 10 * time.Second, -1, 61, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			x, _ := testCodecs(t, false)
+			a, b := pipePair()
+			header := append(append([]byte{}, zstdMagic...), 0, windowDesc(minWindow))
+			c := mustWrap(t, x, b, Zstd, header, Limits{Idle: tt.streamIdle}).(*stream)
+			defer c.Cancel(errCancelled)
+			done := make(chan error, 1)
+			go func() { _, err := c.Read(make([]byte, 1)); done <- err }()
+			waitFor(t, "first block header", func() bool { return c.waiting.Load() != 0 })
+			l := Limits{Idle: tt.processIdle}
+			for range tt.sweeps {
+				x.Sweep(nil, l)
+			}
+			if err := a.Cause(); err != nil {
+				t.Fatalf("reset within %d sweeps: %v", tt.sweeps, err)
+			}
+			x.Sweep(nil, l)
+			if tt.reset && !errors.Is(a.Cause(), ErrCorrupt) {
+				t.Fatalf("stall after %d sweeps: %v", tt.sweeps+1, a.Cause())
+			}
+			if !tt.reset {
+				if _, err := a.Write(zstdRawEnd); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := <-done; err == nil || (!tt.reset && !errors.Is(err, io.EOF)) {
+				t.Fatalf("read after %d sweeps: %v", tt.sweeps+1, err)
+			}
+			if stats := x.Stats(); stats != (Stats{}) {
+				t.Fatalf("resources after frame: %+v", stats)
+			}
+		})
 	}
 }

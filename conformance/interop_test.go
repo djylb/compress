@@ -2,12 +2,17 @@ package conformance
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"testing"
 
 	"github.com/djylb/compress"
+	filecodec "github.com/djylb/compress/zstd"
+	"github.com/golang/snappy"
 	"github.com/klauspost/compress/s2"
 	kz "github.com/klauspost/compress/zstd"
 )
@@ -57,9 +62,9 @@ func TestInterop(t *testing.T) {
 	_, _ = ca.Write(p[:100])
 	_, _ = ca.Write(p[100:])
 	_ = ca.CloseWrite()
-	g, err := io.ReadAll(s2.NewReader(bytes.NewReader(<-out), s2.ReaderMaxBlockSize(snappyBlock)))
+	g, err := io.ReadAll(snappy.NewReader(bytes.NewReader(<-out)))
 	if err != nil || !bytes.Equal(g, p) {
-		t.Fatalf("snappy s2 reader: %v", err)
+		t.Fatalf("snappy reader: %v", err)
 	}
 }
 
@@ -118,5 +123,106 @@ func TestInteropFromOthers(t *testing.T) {
 	want := append(append(append([]byte{}, p[:100000]...), r...), p...)
 	if got, err := recv(buf.Bytes(), compress.Limits{RecvWindow: 64 << 10}); err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("klauspost -> us: %v", err)
+	}
+}
+
+func TestSnappyExternalWriter(t *testing.T) {
+	p := payload(100000)
+	var buf bytes.Buffer
+	w := snappy.NewBufferedWriter(&buf)
+	if _, err := w.Write(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := decode(t, compress.Snappy, buf.Bytes(), compress.Limits{})
+	if err != nil || !bytes.Equal(got, p) {
+		t.Fatalf("external writer: %v", err)
+	}
+}
+
+func TestFrameBoundaries(t *testing.T) {
+	id := []byte{255, 6, 0, 0, 's', 'N', 'a', 'P', 'p', 'Y'}
+	if empty := compressed(t, compress.Snappy, nil, true); !bytes.Equal(empty, id) {
+		t.Fatalf("empty stream: %x", empty)
+	}
+	for _, wire := range [][]byte{nil, id, append(append([]byte{}, id...), id...), {128, 0, 0, 0}} {
+		_, external := io.ReadAll(snappy.NewReader(bytes.NewReader(wire)))
+		_, _, err := decode(t, compress.Snappy, wire, compress.Limits{})
+		if (err == nil) != (external == nil) {
+			t.Fatalf("identifier %x: local %v external %v", wire, err, external)
+		}
+	}
+	skip := []byte{0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 42}
+	want := plainDecode(t, compress.Zstd, skip)
+	got, _, err := decode(t, compress.Zstd, skip, compress.Limits{})
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("skippable frame: %q %v", got, err)
+	}
+}
+
+func TestLongSnappyLiterals(t *testing.T) {
+	for _, n := range []int{1024, 65536} {
+		plain := bytes.Repeat([]byte{'a'}, n)
+		block := binary.AppendUvarint(nil, uint64(n))
+		// Join independently encoded one-byte literals under a single length.
+		literal := s2.EncodeSnappy(nil, plain[:1])[1:]
+		for range plain {
+			block = append(block, literal...)
+		}
+		independent, err := s2.Decode(nil, block)
+		if err != nil || !bytes.Equal(independent, plain) {
+			t.Fatalf("block: %v", err)
+		}
+		sum := crc32.Checksum(plain, crc32.MakeTable(crc32.Castagnoli))
+		length := 4 + len(block)
+		wire := []byte{255, 6, 0, 0, 's', 'N', 'a', 'P', 'p', 'Y', 0, byte(length), byte(length >> 8), byte(length >> 16)}
+		wire = binary.LittleEndian.AppendUint32(wire, (sum>>15|sum<<17)+0xa282ead8)
+		got, _, err := decode(t, compress.Snappy, append(wire, block...), compress.Limits{})
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("%d literals: %v", n, err)
+		}
+	}
+}
+
+// TestFileFrameInterop checks frame count, content size and checksum with
+// an independent decoder when the host provides the standard zstd binding.
+func TestFileFrameInterop(t *testing.T) {
+	var python string
+	for _, name := range []string{"python", "python3"} {
+		path, err := exec.LookPath(name)
+		if err == nil && exec.CommandContext(t.Context(), path, "-c", "from compression import zstd").Run() == nil {
+			python = path
+			break
+		}
+	}
+	const inspect = `from compression import zstd
+import sys
+wire = sys.stdin.buffer.read()
+assert zstd.get_frame_size(wire) == len(wire)
+assert wire[4] & 4
+plain = zstd.decompress(wire)
+assert zstd.get_frame_info(wire).decompressed_size == len(plain)
+sys.stdout.buffer.write(plain)
+`
+	for _, plain := range [][]byte{nil, []byte("abc"), payload(1000), payload(filecodec.FileWindow + 1)} {
+		wire := filecodec.EncodeFile(plain)
+		var h kz.Header
+		if err := h.Decode(wire); err != nil || !h.HasFCS || h.FrameContentSize != uint64(len(plain)) ||
+			h.WindowSize > filecodec.FileWindow || (h.SingleSegment && h.FrameContentSize > filecodec.FileWindow) {
+			t.Fatalf("header for %d bytes: %+v %v", len(plain), h, err)
+		}
+		t.Run("python/"+strconv.Itoa(len(plain)), func(t *testing.T) {
+			if python == "" {
+				t.Skip("no standard zstd binding")
+			}
+			cmd := exec.CommandContext(t.Context(), python, "-c", inspect)
+			cmd.Stdin = bytes.NewReader(wire)
+			got, err := cmd.Output()
+			if err != nil || !bytes.Equal(got, plain) {
+				t.Fatalf("file with %d bytes: decoded %d bytes, error %v", len(plain), len(got), err)
+			}
+		})
 	}
 }

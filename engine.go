@@ -48,14 +48,15 @@ type ZstdEncoder interface {
 
 // ZstdDecoder is a reusable zstd stream decoder over exactly one frame (the
 // package hands it a reader that ends at the frame's end). Reset starts on
-// r (nil: drop the reader).
+// r (nil: drop the reader). Reset must defer all input reads to Read.
+// A Reset error reports local initialization failure.
 type ZstdDecoder interface {
 	io.Reader
 	Reset(r io.Reader) error
 }
 
 // ZstdEngine supplies the zstd codecs; the package does the framing,
-// windows and pooling around them.
+// windows and pooling around them. Factory methods may be called concurrently.
 type ZstdEngine interface {
 	// NewEncoder returns an encoder for frames of the given window, a
 	// power of two from 1 KiB to 512 MiB: fastest level, one goroutine,
@@ -68,7 +69,7 @@ type ZstdEngine interface {
 
 // SnappyEngine supplies the snappy block codec; the package does the
 // framing format (chunks, checksums) around it. Blocks are at most 64 KiB
-// of data.
+// of data. All engine methods may be called concurrently.
 type SnappyEngine interface {
 	// MaxEncodedLen is the largest encoding of n bytes.
 	MaxEncodedLen(n int) int
@@ -96,8 +97,8 @@ type Algorithm struct {
 func NewZstd(e ZstdEngine) Algorithm { return Algorithm{id: Zstd, zstd: e} }
 
 // NewSnappy returns the snappy algorithm (number Snappy) implemented by e.
-// Snappy is the lean algorithm: it holds no memory between writes, so the
-// low-memory mode prefers it.
+// The low-memory mode prefers Snappy because its sender releases the chunk
+// buffer after each write.
 func NewSnappy(e SnappyEngine) Algorithm { return Algorithm{id: Snappy, snappy: e} }
 
 // ID is the algorithm's number.

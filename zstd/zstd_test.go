@@ -8,6 +8,17 @@ import (
 	"github.com/djylb/compress"
 )
 
+// observedBuffer also exposes the buffer's bytes to decoders that recognize it.
+type observedBuffer struct {
+	*bytes.Buffer
+	inspected bool
+}
+
+func (b *observedBuffer) Bytes() []byte {
+	b.inspected = true
+	return b.Buffer.Bytes()
+}
+
 // The engine's encoder writes frames its decoder reads, and the decoder
 // refuses a window above its bound.
 func TestEngine(t *testing.T) {
@@ -34,8 +45,12 @@ func TestEngine(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := dec.Reset(bytes.NewReader(frame)); err != nil {
+		input := &observedBuffer{Buffer: bytes.NewBuffer(frame)}
+		if err := dec.Reset(input); err != nil {
 			return nil, err
+		}
+		if input.inspected || input.Len() != len(frame) {
+			t.Fatal("Reset read the buffered input before Read")
 		}
 		return io.ReadAll(dec)
 	}

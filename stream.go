@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -19,7 +20,8 @@ type Stream interface {
 	CloseWrite() error
 	// Cancel aborts both directions with cause: ErrCorrupt (wrapped) when
 	// the peer sent invalid data, else the cause given to the wrapper's
-	// own Cancel.
+	// own Cancel or a local decoder initialization error. Cancel must unblock
+	// concurrent transport reads and writes.
 	Cancel(cause error)
 }
 
@@ -30,7 +32,7 @@ var ErrCorrupt = errors.New("compress: corrupt stream")
 
 var errStalled = fmt.Errorf("%w: received frame stalled", ErrCorrupt)
 
-// Adaptive skip: the first judgeBytes a direction sends through the
+// Adaptive skip: complete writes (Snappy chunks) through judgeBytes sent to the
 // encoder are judged once; compressed to at least skipPercent of the input
 // the direction turns passthrough for good.
 const (
@@ -51,15 +53,18 @@ const (
 // zstd block or snappy chunks) before it returns; a zstd frame stays open
 // while the stream writes and ends after Limits.Idle without writes (see
 // Sweep), on CloseWrite or Close; Cancel drops the codecs at once. alg must
-// be Supported (else ErrUnsupported); None returns s unchanged.
+// be Supported (else ErrUnsupported); None returns s unchanged when prefix is empty. Wrap copies prefix.
 func (x *Codecs) Wrap(s Stream, alg Alg, prefix []byte, l Limits) (Stream, error) {
+	if alg != None && !x.Supported(alg) {
+		return nil, fmt.Errorf("%w: %v", ErrUnsupported, alg)
+	}
+	if len(prefix) > 0 {
+		s = &prefixStream{Stream: s, prefix: slices.Clone(prefix)}
+	}
 	if alg == None {
 		return s, nil
 	}
-	if !x.Supported(alg) {
-		return nil, fmt.Errorf("%w: %v", ErrUnsupported, alg)
-	}
-	c := &stream{s: s, x: x, alg: alg, lim: l, prefix: prefix, send: sendWindow(l), recv: x.recvWindow(l)}
+	c := &stream{s: s, x: x, alg: alg, lim: l, send: sendWindow(l), recv: x.recvWindow(l)}
 	c.out.w = s
 	c.in.r = s
 	c.zf.src = src{c}
@@ -67,44 +72,82 @@ func (x *Codecs) Wrap(s Stream, alg Alg, prefix []byte, l Limits) (Stream, error
 	return c, nil
 }
 
+// prefixStream owns only handshake read-ahead. All other I/O, including
+// transport-specific write and half-close errors, passes through unchanged.
+type prefixStream struct {
+	Stream
+	prefix []byte
+	mu     sync.Mutex
+}
+
+func (s *prefixStream) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	if len(s.prefix) > 0 {
+		n := copy(p, s.prefix)
+		s.prefix = s.prefix[n:]
+		if len(s.prefix) == 0 {
+			s.prefix = nil
+		}
+		s.mu.Unlock()
+		return n, nil
+	}
+	s.mu.Unlock()
+	return s.Stream.Read(p)
+}
+
+func (s *prefixStream) clear() {
+	s.mu.Lock()
+	s.prefix = nil
+	s.mu.Unlock()
+}
+
+func (s *prefixStream) Close() error {
+	s.clear()
+	return s.Stream.Close()
+}
+func (s *prefixStream) Cancel(cause error) {
+	s.clear()
+	s.Stream.Cancel(cause)
+}
+
 // stream is a compressing Stream. The write side (wmu) and the read side
 // (rmu) are independent; the fields are ordered for size, each marked with
 // the lock that guards it (w, r) or atomic.
 type stream struct {
-	enc     ZstdEncoder   // w: fEnc only
-	rerr    error         // r
-	s       Stream        // the transport
-	dec     *zdec         // r: zstd, inside a frame only
-	x       *Codecs       //
-	in      counter       // r
-	out     wcounter      // w
-	sc      snappyDec     // r: snappy, the chunk being served
-	prefix  []byte        // r: compressed bytes read before Wrap
-	zf      zframe        // r: zstd frame parser
-	lim     Limits        //
-	encIn   int64         // w: bytes through the encoder, for the adaptive skip
-	encOut  int64         // w: their compressed size
-	alg     Alg           //
-	got     int64         // r: decompressed bytes
-	rframe  int64         // r: zstd frames received
-	recv    uint64        // hard limit of frames received
-	recvGen atomic.Uint64 // sweep generation of the last bytes of a received frame
-	send    uint64        // largest window sent
-	lastGen atomic.Uint64 // sweep generation of the last write
-	state   int           // w: frame state
-	frames  int64         // w: zstd frames sent
-	rmu     sync.Mutex
-	wmu     sync.Mutex
-	rwait   atomic.Bool // a Read waits on the transport
-	endHeld atomic.Bool // idleEnd holds wmu (briefly: a frame end)
-	cancel  atomic.Bool // Cancel (or a stall reset): no frame end to write
-	closed  atomic.Bool // Close or Cancel: drop the encoder on exit
-	ending  atomic.Bool // an idle end is queued
-	spill   byte        // r: a byte the frame-end probe read
-	spilt   bool        // r
-	wended  bool        // w
-	raw     bool        // w: passthrough for good, adaptive skip
-	judged  bool        // w
+	enc      ZstdEncoder // w: fEnc only
+	werr     error
+	probeErr error
+	rerr     error         // r
+	s        Stream        // the transport
+	dec      *zdec         // r: zstd, inside a frame only
+	x        *Codecs       //
+	in       counter       // r
+	out      wcounter      // w
+	sc       snappyDec     // r: snappy, the chunk being served
+	zf       zframe        // r: zstd frame parser
+	lim      Limits        //
+	encIn    int64         // w: bytes through the encoder, for the adaptive skip
+	encOut   int64         // w: their compressed size
+	alg      Alg           //
+	got      int64         // r: decompressed bytes
+	rframe   int64         // r: zstd frames received
+	recv     uint64        // hard limit of frames received
+	waiting  atomic.Uint64 // generation + 1 while waiting for bytes inside a zstd frame
+	send     uint64        // largest window sent
+	lastGen  atomic.Uint64 // sweep generation of the last write
+	state    int           // w: frame state
+	frames   int64         // w: zstd frames sent
+	rmu      sync.Mutex
+	wmu      sync.Mutex
+
+	cancel atomic.Bool // Cancel (or a stall reset): no frame end to write
+	closed atomic.Bool // Close or Cancel: drop the encoder on exit
+	ending atomic.Bool // an idle end is queued
+	spill  byte        // r: a byte the frame-end probe read
+	spilt  bool        // r
+	wended bool        // w
+	raw    bool        // w: passthrough for good, adaptive skip
+	judged bool        // w
 }
 
 // counter counts the compressed bytes read and keeps the transport error.
@@ -115,10 +158,16 @@ type counter struct {
 }
 
 func (c *counter) Read(p []byte) (int, error) {
+	if c.err != nil {
+		return 0, c.err
+	}
 	n, err := c.r.Read(p)
 	c.n += int64(n)
 	if err != nil {
 		c.err = err
+		if n > 0 {
+			err = nil
+		}
 	}
 	return n, err
 }
@@ -132,55 +181,66 @@ type wcounter struct {
 func (c *wcounter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += int64(n)
+	if n < len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
 	return n, err
 }
 
-// src is what the decoders read: the prefix, then the transport.
+// src tracks transport waits that can pin a zstd decoder.
 type src struct{ c *stream }
 
 func (s src) Read(p []byte) (int, error) {
 	c := s.c
-	if len(c.prefix) > 0 {
-		n := copy(p, c.prefix)
-		c.in.n += int64(n)
-		c.prefix = c.prefix[n:]
-		return n, nil
+	if c.dec == nil {
+		return c.in.Read(p)
 	}
-	c.rwait.Store(true)
+	c.waiting.Store(c.x.gen.Load() + 1)
 	n, err := c.in.Read(p)
-	c.rwait.Store(false)
-	if n > 0 {
-		c.recvGen.Store(c.x.gen.Load())
-	}
+	c.waiting.Store(0)
 	return n, err
 }
 
 func (c *stream) Write(p []byte) (int, error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	defer c.dropIfClosed()
-	if c.wended {
+	if c.werr != nil {
+		return 0, c.werr
+	}
+	if c.wended || c.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	c.lastGen.Store(c.x.gen.Load())
+	var n int
+	var err error
 	if c.alg == Zstd {
-		return c.writeZstd(p)
+		n, err = c.writeZstd(p)
+	} else {
+		n, err = c.writeSnappy(p)
 	}
-	if err := c.writeSnappy(p); err != nil {
-		return 0, err
+	c.lastGen.Store(c.x.gen.Load())
+	return n, c.writeError(err)
+}
+
+func (c *stream) writeError(err error) error {
+	if err != nil && c.werr == nil {
+		c.werr = err
+		c.abandon()
 	}
-	return len(p), nil
+	return c.werr
 }
 
 // judge counts n input bytes that went through the encoder as out bytes
 // and decides the adaptive skip once; wmu held.
 func (c *stream) judge(n, out int64) {
+	if c.judged {
+		return
+	}
 	c.encIn += n
 	c.encOut += out
-	if !c.judged && c.encIn >= judgeBytes {
+	if c.encIn >= judgeBytes {
 		c.judged = true
 		c.raw = c.encOut*100 >= c.encIn*skipPercent
 	}
@@ -213,40 +273,31 @@ func (c *stream) dropEnc() {
 	}
 }
 
-// idleEnd ends the frame if the stream has not written since generation
-// g-2 (Sweep).
-func (c *stream) idleEnd(g uint64) {
+// idleEnd rechecks activity after acquiring the write lock.
+func (c *stream) idleEnd(g uint64, l Limits) {
 	c.wmu.Lock()
-	c.endHeld.Store(true)
 	defer c.wmu.Unlock()
-	defer c.endHeld.Store(false)
-	defer c.dropIfClosed()
-	c.ending.Store(false)
-	if c.lastGen.Load()+2 < g && !c.wended {
-		_ = c.endFrame() // a failed write fails the next Write too
+	defer c.ending.Store(false)
+	if c.idleDue(g, l) && !c.closed.Load() && !c.wended {
+		_ = c.writeError(c.endFrame())
 	}
 }
 
-// stalled resets a stream whose received frame got no new bytes for too
-// long while its reader waited (Sweep): the transport is cancelled with
-// ErrCorrupt, and the waiting Read returns and gives the decoder back.
-func (c *stream) stalled() {
-	if !c.rwait.Load() {
-		return // the reader is slow, not the peer: the data waits for it
+// Claim the same transport wait that Sweep observed. Every new wait after
+// selection starts in a later generation, including waits in another frame.
+func (c *stream) stalled(wait uint64) {
+	if c.waiting.CompareAndSwap(wait, 0) {
+		c.Cancel(errStalled)
 	}
-	c.x.untrackRecv(c)
-	c.cancel.Store(true)
-	c.closed.Store(true)
-	c.s.Cancel(errStalled)
 }
 
-// finish ends the compressed stream; wmu held. A zstd stream has at least
-// one frame, so an empty one gets an empty frame.
-func (c *stream) finish() error {
-	if c.wended {
-		return nil
+// finishFrame writes the last framing bytes, including an identifier or a
+// frame for an empty stream. wmu held.
+func (c *stream) finishFrame() error {
+	if c.alg == Snappy && c.out.n == 0 {
+		_, err := c.out.Write(snappyID)
+		return err
 	}
-	c.wended = true
 	if c.alg != Zstd {
 		return nil
 	}
@@ -257,55 +308,68 @@ func (c *stream) finish() error {
 	return c.endFrame()
 }
 
+// endWrite ends the write direction once. A half-close still sends FIN
+// after a write failure so the peer can finish reading. wmu held.
+func (c *stream) endWrite(halfClose bool) error {
+	if c.cancel.Load() {
+		if c.werr != nil {
+			return c.werr
+		}
+		return io.ErrClosedPipe
+	}
+	if c.wended {
+		return c.werr
+	}
+	c.wended = true
+	err := c.werr
+	if err == nil {
+		err = c.finishFrame()
+	}
+	if halfClose {
+		if finErr := c.s.CloseWrite(); err == nil {
+			err = finErr
+		}
+	}
+	return c.writeError(err)
+}
+
 // CloseWrite ends the compressed stream, then sends FIN.
 func (c *stream) CloseWrite() error {
 	c.wmu.Lock()
-	err := c.finish()
-	c.wmu.Unlock()
-	if err != nil {
-		return err
-	}
-	return c.s.CloseWrite()
+	defer c.wmu.Unlock()
+	return c.endWrite(true)
 }
 
-// Close ends the compressed stream if still open, closes the stream and
-// releases the codecs.
+// Close waits for pending writes and finishes their frame. Cancel interrupts
+// this wait when the peer stops reading.
 func (c *stream) Close() error {
 	c.closed.Store(true)
-	var err error
-	locked := c.wmu.TryLock()
-	if !locked && c.endHeld.Load() {
-		c.wmu.Lock() // an idle frame end is being written: wait for it
-		locked = true
-	}
-	if locked {
-		err = c.finish()
-		c.abandon()
-		c.wmu.Unlock()
-	}
+	c.wmu.Lock()
+	err := c.endWrite(false)
+	c.wmu.Unlock()
 	if cerr := c.s.Close(); err == nil {
 		err = cerr
 	}
-	c.releaseDecNow()
+	c.closeReader()
 	return err
 }
 
-// Cancel resets the stream with cause and drops the codecs without ending
-// them.
-func (c *stream) Cancel(cause error) {
+func (c *stream) abort(cause error) {
 	c.cancel.Store(true)
 	c.closed.Store(true)
 	c.s.Cancel(cause)
-	if c.wmu.TryLock() {
-		c.abandon()
-		c.wmu.Unlock()
-	}
-	c.releaseDecNow()
+	c.wmu.Lock()
+	c.abandon()
+	c.wmu.Unlock()
+}
+
+func (c *stream) Cancel(cause error) {
+	c.abort(cause)
+	c.closeReader()
 }
 
 // abandon drops the write side's state; wmu held.
 func (c *stream) abandon() {
-	c.wended = true
 	c.dropEnc()
 	if c.state != fNone {
 		c.state = fNone
@@ -313,29 +377,12 @@ func (c *stream) abandon() {
 	}
 }
 
-// dropIfClosed gives the write side's state back once the stream was
-// closed while wmu was held; after Close (not Cancel) it first ends the
-// frame so the peer sees a clean end where the transport still takes it.
-// wmu held.
-func (c *stream) dropIfClosed() {
-	if !c.closed.Load() {
-		return
-	}
-	if !c.cancel.Load() {
-		_ = c.finish()
-	}
-	c.abandon()
-}
-
-// releaseDecNow releases the read side unless a Read is in it (that Read
-// fails on the closed transport and releases it).
-func (c *stream) releaseDecNow() {
-	if c.rmu.TryLock() {
-		c.releaseDec()
-		if c.rerr == nil {
-			c.rerr = io.ErrClosedPipe
-		}
-		c.rmu.Unlock()
+func (c *stream) closeReader() {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	c.releaseDec()
+	if c.rerr == nil {
+		c.rerr = io.ErrClosedPipe
 	}
 }
 
@@ -358,6 +405,9 @@ func (c *stream) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if c.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
 	var n int
 	var err error
 	if c.alg == Zstd {
@@ -366,10 +416,13 @@ func (c *stream) Read(p []byte) (int, error) {
 		n, err = c.sc.Read(p)
 	}
 	c.got += int64(n)
-	if ratio, ok := value(c.lim.MaxRatio, DefaultMaxRatio); ok && c.got > ratioSlack && (c.got-ratioSlack)/max(ratio, 1) > c.in.n {
+	if exceedsRatio(c.got, c.in.n, c.lim.MaxRatio) {
 		return 0, c.fail(errors.New("compression ratio exceeded"))
 	}
 	switch {
+	case c.rerr != nil:
+		c.releaseDec()
+		return n, c.rerr
 	case err == nil:
 		if c.closed.Load() {
 			c.releaseDec()
@@ -390,8 +443,31 @@ func (c *stream) Read(p []byte) (int, error) {
 // fail resets the stream with ErrCorrupt; rmu held.
 func (c *stream) fail(cause error) error {
 	c.rerr = fmt.Errorf("%w: %w", ErrCorrupt, cause)
-	c.s.Cancel(c.rerr)
-	c.closed.Store(true)
+	c.abort(c.rerr)
 	c.releaseDec()
 	return c.rerr
+}
+
+func (c *stream) idleDue(g uint64, l Limits) bool {
+	periods := c.idlePeriods(l)
+	return periods != 0 && c.lastGen.Load()+periods < g
+}
+
+func (c *stream) idlePeriods(l Limits) uint64 {
+	if idleOf(l) == 0 {
+		return 0
+	}
+	duration := c.lim.Idle
+	if duration == 0 {
+		duration = idleOf(l)
+	}
+	if duration <= 0 {
+		return 0
+	}
+	return 1 + uint64((duration-1)/SweepPeriod(l))
+}
+
+func exceedsRatio(plain, wire, limit int64) bool {
+	ratio, limited := value(limit, DefaultMaxRatio)
+	return limited && plain > ratioSlack && (plain-ratioSlack-1)/ratio >= wire
 }

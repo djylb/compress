@@ -3,6 +3,7 @@ package compress
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -23,16 +24,11 @@ const (
 
 const (
 	ratioSlack        = 16 << 20
-	maxDeclaredWindow = 1 << 29 // zstd's largest window, for "unlimited"
+	maxDeclaredWindow = 1 << 29 // implementation window ceiling, for "unlimited"
 	minSweepPeriod    = 50 * time.Millisecond
 	idleOffRecheck    = 5 * time.Second
-	// stallGens: a received frame with no new block for this many sweep
-	// generations (3 × the idle time) resets its stream: an honest sender
-	// ends an idle frame within 1.5 × the idle time.
+	// A decoder waiting continuously on the transport for this many whole periods is stalled.
 	stallGens = 6
-	// stallOff bounds an open received frame without new blocks when
-	// frames are not ended on idleness.
-	stallOff = 300 * time.Second
 )
 
 // Limits are the limits of a stream and the windows of its session. A zero
@@ -43,11 +39,11 @@ type Limits struct {
 	SendWindow int64         // zstd window sent; DefaultSendWindow, unlimited = the peer's declaration (8 MiB without one)
 	Streams    int64         // frames holding an encoder; DefaultStreams, DefaultStreamsLow in the low-memory mode
 	Idle       time.Duration // no writes for this long ends a zstd frame; DefaultIdle, unlimited = never
-	// PeerWindow is the receive window the peer declared, bounding every
+	// PeerWindow is the receive window the peer declared, bounding every zstd
 	// frame sent; 0 = none declared.
 	PeerWindow uint64
-	// RecvWindow is the window this end declared: the hard limit of frames
-	// received; 0 = what Codecs.DeclaredWindow gives.
+	// RecvWindow is the window this end declared: the hard limit of zstd frames
+	// received, capped at 512 MiB; 0 = what Codecs.DeclaredWindow gives.
 	RecvWindow uint64
 }
 
@@ -76,9 +72,9 @@ var ErrUnsupported = errors.New("compress: unsupported algorithm")
 // A zstd frame stays open while its stream is active, each flush ending a
 // block; after the idle time without writes the sweeper (Sweep) ends the
 // frame and returns the encoder to the pool, and the receiver returns its
-// decoder at the frame end. Idle streams so hold no codec memory. At most
+// decoder at the frame end. An unfinished frame can retain a decoder. At most
 // Limits.Streams frames hold an encoder at once; the others, and a
-// direction whose first 64 KiB through the encoder do not compress, send
+// direction whose initial writes through the 64 KiB boundary do not compress, send
 // passthrough frames (stored blocks).
 type Codecs struct {
 	zenc     sync.Map // window uint64 → *sync.Pool of ZstdEncoder
@@ -108,9 +104,9 @@ func NewCodecs(low bool, algs ...Algorithm) (*Codecs, error) {
 			return nil, fmt.Errorf("compress: algorithm %v registered twice", a.id)
 		}
 		switch {
-		case a.id == Zstd && a.zstd != nil:
+		case a.id == Zstd && hasEngine(a.zstd):
 			c.zstd = a.zstd
-		case a.id == Snappy && a.snappy != nil:
+		case a.id == Snappy && hasEngine(a.snappy):
 			c.snappy = a.snappy
 		default:
 			return nil, errors.New("compress: algorithm without an engine")
@@ -155,7 +151,7 @@ func LowMemory(total uint64) bool { return total > 0 && total < LowMemoryTotal }
 
 // MemLimit is the Go soft memory limit suggested for a machine with total
 // memory in the low-memory mode: MemLimitPercent of it (0 when unknown).
-func MemLimit(total uint64) int64 { return int64(total * MemLimitPercent / 100) }
+func MemLimit(total uint64) int64 { return int64(total / (100 / MemLimitPercent)) }
 
 // Algs are the algorithms this process can decompress in order of
 // preference (the order registered, the lean ones first in the low-memory
@@ -221,7 +217,7 @@ func (x *Codecs) Available(l Limits) bool {
 	return !ok || x.encoders.Load() < n
 }
 
-// Stats is a snapshot of the process's codec state.
+// Stats is an approximate sample of the process's codec state.
 type Stats struct {
 	Encoders  int64 // encoders in use
 	Open      int   // open zstd frames being sent
@@ -270,7 +266,7 @@ func (x *Codecs) DeclaredWindow(l Limits) uint64 {
 // recvWindow is the hard limit of the frames a stream receives.
 func (x *Codecs) recvWindow(l Limits) uint64 {
 	if l.RecvWindow != 0 {
-		return l.RecvWindow
+		return min(l.RecvWindow, maxDeclaredWindow)
 	}
 	return x.DeclaredWindow(l)
 }
@@ -300,15 +296,6 @@ func idleOf(l Limits) time.Duration {
 		return 0
 	}
 	return l.Idle
-}
-
-// stallOf is the stall bound in sweep generations: 3 × the idle time, or
-// stallOff over the period SweepPeriod gives with no idle ending.
-func stallOf(l Limits) uint64 {
-	if idleOf(l) > 0 {
-		return stallGens
-	}
-	return uint64(stallOff / idleOffRecheck)
 }
 
 // track registers a stream whose frame opened; untrack when it ends.
@@ -343,7 +330,7 @@ func (x *Codecs) untrackRecv(c *stream) {
 // ended on idleness.
 func SweepPeriod(l Limits) time.Duration {
 	d := idleOf(l) / 2
-	if d <= 0 {
+	if idleOf(l) == 0 {
 		d = idleOffRecheck
 	}
 	return max(d, minSweepPeriod)
@@ -351,38 +338,54 @@ func SweepPeriod(l Limits) time.Duration {
 
 // Sweep advances the idle generation; the caller runs it once per
 // SweepPeriod, one loop per process and no goroutine per stream. It ends
-// the frames of the streams that wrote nothing for two whole generations,
-// so a frame ends after an idle time in [idle, 1.5·idle). Ending writes
-// the frame end to the stream, which may wait for flow control, so each is
-// handed to spawn (nil: run here). It also resets the streams whose
-// received frame got no new block for a stall time (3 × the idle time): a
-// peer cannot pin a decoder with a frame it never ends. l gives the idle
-// time.
+// each frame after its stream's idle duration rounded up to whole periods.
+// A zero stream Idle inherits l.Idle. Negative l.Idle disables idle ends.
+// Ending a frame may wait for flow control, so Sweep hands the operation
+// to spawn (nil runs it inline). It also cancels a stream whose decoder
+// continuously waits on the transport for three rounded idle intervals
+// (at least six sweep periods). Disabling idle ends disables this reset.
 func (x *Codecs) Sweep(spawn func(func()), l Limits) {
 	g := x.gen.Add(1)
-	endIdle, stall := idleOf(l) > 0, stallOf(l)
-	var idle, stalled []*stream
+	var idle []*stream
+	type candidate struct {
+		c    *stream
+		wait uint64
+	}
+	var stalled []candidate
 	x.mu.Lock()
 	for c := range x.open {
-		if endIdle && c.lastGen.Load()+2 < g && c.ending.CompareAndSwap(false, true) {
+		if c.idleDue(g, l) && c.ending.CompareAndSwap(false, true) {
 			idle = append(idle, c)
 		}
 	}
 	for c := range x.recv {
-		if c.recvGen.Load()+stall < g {
-			stalled = append(stalled, c)
+		periods := c.idlePeriods(l)
+		if wait := c.waiting.Load(); wait != 0 && periods != 0 && wait+max(stallGens, 3*periods) <= g {
+			stalled = append(stalled, candidate{c, wait})
 		}
 	}
 	x.mu.Unlock()
 	for _, c := range idle {
-		f := func() { c.idleEnd(g) }
+		f := func() { c.idleEnd(g, l) }
 		if spawn == nil {
 			f()
 		} else {
 			spawn(f)
 		}
 	}
-	for _, c := range stalled {
-		c.stalled()
+	for _, entry := range stalled {
+		entry.c.stalled(entry.wait)
+	}
+}
+
+func hasEngine(e any) bool {
+	v := reflect.ValueOf(e)
+	switch v.Kind() {
+	case reflect.Invalid:
+		return false
+	case reflect.Pointer, reflect.Map, reflect.Func, reflect.Slice, reflect.Chan:
+		return !v.IsNil()
+	default:
+		return true
 	}
 }

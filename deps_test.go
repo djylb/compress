@@ -19,13 +19,13 @@ func TestStandardLibraryOnly(t *testing.T) {
 		t.Skip("no go command")
 	}
 	const module = "github.com/djylb/compress"
-	out, err := exec.CommandContext(t.Context(), goCmd, "list", "-deps", "-test", "-f", "{{.ImportPath}} {{.Standard}}", "./...").Output()
+	out, err := exec.CommandContext(t.Context(), goCmd, "list", "-deps", "-test", "-f", "{{if not .Standard}}{{if .Module}}{{.Module.Path}}{{else}}generated:{{.ImportPath}}{{end}}{{end}}", "./...").Output()
 	if err != nil {
 		t.Fatalf("go list: %v", err)
 	}
 	for line := range strings.Lines(string(out)) {
-		path, std, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if std != "true" && path != module && !strings.HasPrefix(path, module+"/") && !strings.HasPrefix(path, module+".") && !strings.HasPrefix(path, module+"_") {
+		path := strings.TrimSpace(line)
+		if path != "" && path != module && path != "generated:"+module+".test" {
 			t.Errorf("dependency outside the standard library: %s", path)
 		}
 	}

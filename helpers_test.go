@@ -3,11 +3,9 @@ package compress
 import (
 	"bytes"
 	"errors"
-	"io"
-	"math/rand/v2"
-	"runtime"
 	"testing"
-	"time"
+
+	"github.com/djylb/compress/internal/teststream"
 )
 
 // errCancelled is the cause the tests cancel with.
@@ -53,53 +51,16 @@ func pair(tb testing.TB, alg Alg) (Stream, Stream, *pipeStream) {
 }
 
 // payload is half repetitive text, half random bytes.
-func payload(n int) []byte {
-	r := rand.New(rand.NewPCG(1, 2))
-	b := make([]byte, n)
-	for i := range b {
-		if i/4096%2 == 0 {
-			b[i] = "the quick brown fox "[i%20]
-		} else {
-			b[i] = byte(r.Uint32())
-		}
-	}
-	return b
-}
+var payload = teststream.Payload
 
 // runs is n bytes both fake engines compress: one repeated byte.
 func runs(n int) []byte { return bytes.Repeat([]byte{'a'}, n) }
 
 // random is n incompressible bytes.
-func random(n int) []byte {
-	r := rand.New(rand.NewPCG(3, 4))
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = byte(r.Uint32())
-	}
-	return b
-}
-
-func heapNow() int64 {
-	runtime.GC()
-	runtime.GC()
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	return int64(m.HeapAlloc)
-}
+var random = teststream.Random
 
 // transfer writes p on a and reads it on b.
-func transfer(t *testing.T, a, b Stream, p []byte) {
-	t.Helper()
-	errc := make(chan error, 1)
-	go func() { _, err := a.Write(p); errc <- err }()
-	got := make([]byte, len(p))
-	if _, err := io.ReadFull(b, got); err != nil || !bytes.Equal(got, p) {
-		t.Fatalf("transfer: %v", err)
-	}
-	if err := <-errc; err != nil {
-		t.Fatal(err)
-	}
-}
+var transfer = teststream.Transfer
 
 type ends struct{ a, b Stream }
 
@@ -111,16 +72,7 @@ func cancelAll(es []ends) {
 }
 
 // waitFor polls cond for up to 5 s.
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	for range 500 {
-		if cond() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
+var waitFor = teststream.WaitFor
 
 // spawnGo runs Sweep's frame ends on their own goroutines.
 func spawnGo(f func()) { go f() }
@@ -141,21 +93,7 @@ func compressedOn(t *testing.T, x *Codecs, alg Alg, p []byte, end bool, l Limits
 	t.Helper()
 	a, b := pipePair()
 	ca := mustWrap(t, x, a, alg, nil, l)
-	out := make(chan []byte)
-	go func() { r, _ := io.ReadAll(b); out <- r }()
-	if len(p) > 0 {
-		if _, err := ca.Write(p); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if end {
-		_ = ca.CloseWrite()
-	} else {
-		_ = a.CloseWrite()
-	}
-	r := <-out
-	ca.Cancel(errCancelled) // an unended encoder is returned
-	return r
+	return teststream.Encode(t, a, b, ca, p, end)
 }
 
 func compressed(t *testing.T, alg Alg, p []byte, end bool) []byte {
@@ -169,10 +107,5 @@ func decode(t *testing.T, alg Alg, raw []byte, l Limits) ([]byte, *pipeStream, e
 	t.Helper()
 	a, b := pipePair()
 	cb := mustWrap(t, tc, b, alg, raw[:len(raw)/2], l)
-	go func() {
-		_, _ = a.Write(raw[len(raw)/2:])
-		_ = a.CloseWrite()
-	}()
-	got, err := io.ReadAll(cb)
-	return got, a, err
+	return teststream.Decode(a, cb, raw[len(raw)/2:])
 }
