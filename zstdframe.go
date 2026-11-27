@@ -19,11 +19,9 @@ var errWindow = errors.New("compress: zstd window size exceeded")
 // window).
 const rawBlockMax = 16 << 10
 
-// Read-only byte strings of the framing.
-var (
-	zstdMagic  = []byte{0x28, 0xb5, 0x2f, 0xfd} //nolint:gochecknoglobals // constant frame magic
-	zstdRawEnd = []byte{0x01, 0x00, 0x00}       //nolint:gochecknoglobals // last raw block, size 0
-)
+const zstdMagic = "\x28\xb5\x2f\xfd"
+
+var zstdRawEnd = []byte{0x01, 0x00, 0x00} //nolint:gochecknoglobals // The empty last block is a shared read-only slice so writing it needs no allocation.
 
 // pow2Floor is the largest power of two ≤ w (w ≥ 1).
 func pow2Floor(w uint64) uint64 { return 1 << (63 - bits.LeadingZeros64(w)) }

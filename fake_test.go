@@ -190,7 +190,7 @@ func (d *fakeDec) header() error {
 	if _, err := io.ReadFull(d.r, h[:]); err != nil {
 		return err
 	}
-	if string(h[:4]) != string(zstdMagic) {
+	if string(h[:4]) != zstdMagic {
 		return errors.New("fake zstd: magic")
 	}
 	fhd := h[4]

@@ -21,8 +21,8 @@ func (x *Codecs) putBuf(b *[]byte) {
 }
 
 var (
-	snappyID = []byte{0xff, 0x06, 0x00, 0x00, 's', 'N', 'a', 'P', 'p', 'Y'} //nolint:gochecknoglobals // constant stream identifier chunk
-	crcTable = crc32.MakeTable(crc32.Castagnoli)                            //nolint:gochecknoglobals // computed once, read-only
+	snappyID = []byte{0xff, 0x06, 0x00, 0x00, 's', 'N', 'a', 'P', 'p', 'Y'} //nolint:gochecknoglobals // The wire identifier is a shared read-only slice so writing it needs no allocation.
+	crcTable = crc32.MakeTable(crc32.Castagnoli)                            //nolint:gochecknoglobals // The Castagnoli table is initialized once and shared by all chunk checksums.
 )
 
 func maskCRC(c uint32) uint32 { return (c>>15 | c<<17) + 0xa282ead8 }

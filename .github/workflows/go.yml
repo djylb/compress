@@ -29,8 +29,6 @@ jobs:
       - uses: actions/setup-go@v7
         if: matrix.go == 'go.mod'
         with:
-          # The action defines this input in its metadata.
-          # noinspection UndefinedParamsPresent
           go-version-file: go.mod
           cache: false
       - uses: actions/setup-go@v7
