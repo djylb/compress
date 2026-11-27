@@ -12,11 +12,8 @@ permissions:
   contents: read
 
 jobs:
-  # The repository is four modules joined by go.work (the nested ones do not
-  # require the root), so every command runs inside the workspace: from the
-  # module's directory, with the go.work at the root found by the go command.
   test:
-    name: test (${{ matrix.module }}, ${{ matrix.os }}, go ${{ matrix.go }})
+    name: workspace test (${{ matrix.module }}, ${{ matrix.os }}, go ${{ matrix.go }})
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +38,29 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache: false
+      - run: go work init . ./zstd ./snappy ./conformance
+        working-directory: .
+      - run: go test -race -count=1 -timeout 300s ./...
+
+  standalone:
+    name: standalone build and test (${{ matrix.module }})
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [ zstd, snappy, conformance ]
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: 'off'
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache: false
+      - run: go build ./...
       - run: go test -race -count=1 -timeout 300s ./...
 
   cross-vet:
@@ -69,7 +89,7 @@ jobs:
           do
             export GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0
             echo "::group::$target"
-            { go vet ./... && go test -c -o /dev/null ./...; } || failed+=("$target")
+            { go vet ./... && go test -c -timeout 300s -o /dev/null ./...; } || failed+=("$target")
             echo "::endgroup::"
           done
           if [ ${#failed[@]} -gt 0 ]; then

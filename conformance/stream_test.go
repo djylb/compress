@@ -16,7 +16,7 @@ import (
 func TestRoundTrip(t *testing.T) {
 	for _, alg := range tc.Algs() {
 		for _, n := range []int{0, 1, 70 << 10, 4 << 20} {
-			ca, cb := pair(t, alg, compress.Limits{})
+			ca, cb := pair(t, alg, compress.StreamLimits{})
 			if err := teststream.RoundTrip(ca, cb, payload(n), payload(n/3)); err != nil {
 				t.Fatalf("alg %v n %d: %v", alg, n, err)
 			}
@@ -47,7 +47,7 @@ func TestBadInput(t *testing.T) {
 		}
 		cases["cut"] = full[:len(full)-len(full)/3]
 		for name, raw := range cases {
-			_, peer, err := decode(t, alg, raw, compress.Limits{})
+			_, peer, err := decode(t, alg, raw, compress.StreamLimits{})
 			corrupt(alg.String()+" "+name, peer, err)
 		}
 	}
@@ -55,15 +55,15 @@ func TestBadInput(t *testing.T) {
 	zeros := make([]byte, 40<<20)
 	for _, alg := range tc.Algs() {
 		raw := compressed(t, alg, zeros, true)
-		_, peer, err := decode(t, alg, raw, compress.Limits{MaxRatio: 1})
+		_, peer, err := decode(t, alg, raw, compress.StreamLimits{MaxRatio: 1})
 		corrupt(alg.String()+" ratio", peer, err)
-		if got, _, err := decode(t, alg, raw, compress.Limits{MaxRatio: -1}); err != nil || len(got) != len(zeros) {
+		if got, _, err := decode(t, alg, raw, compress.StreamLimits{MaxRatio: -1}); err != nil || len(got) != len(zeros) {
 			t.Errorf("alg %v unlimited ratio: %d %v", alg, len(got), err)
 		}
 	}
 	// Window: the encoder's 64 KiB window exceeds a 32 KiB limit.
 	raw := compressed(t, compress.Zstd, payload(2<<20), true)
-	if _, _, err := decode(t, compress.Zstd, raw, compress.Limits{RecvWindow: 32 << 10}); !errors.Is(err, compress.ErrCorrupt) {
+	if _, _, err := decode(t, compress.Zstd, raw, compress.StreamLimits{RecvWindow: 32 << 10}); !errors.Is(err, compress.ErrCorrupt) {
 		t.Errorf("zstd window: %v", err)
 	}
 }
@@ -84,7 +84,7 @@ func TestAdaptiveSkip(t *testing.T) {
 			{"text", bytes.Repeat([]byte("compressible "), judgeBytes/10), false},
 		} {
 			a, b := pipePair()
-			ca := wrap(t, tc, a, alg, nil, compress.Limits{})
+			ca := wrap(t, tc, a, alg, nil, compress.StreamLimits{})
 			out := make(chan []byte)
 			go func() { r, _ := io.ReadAll(b); out <- r }()
 			_, _ = ca.Write(c.first)
@@ -101,13 +101,13 @@ func TestAdaptiveSkip(t *testing.T) {
 	}
 }
 
-// TestStreamCap: with Limits.Streams taken by open frames, a stream sends
+// TestStreamCap: with Config.Streams taken by open frames, a stream sends
 // passthrough, which both a peer and the plain libraries decode; a freed
 // slot is taken by the next write.
 func TestStreamCap(t *testing.T) {
 	for _, alg := range tc.Algs() {
-		x := newCodecs(t)
-		l := compress.Limits{Streams: 1}
+		x := newCodecs(t, compress.Config{Streams: 1})
+		l := compress.StreamLimits{}
 		a1, b1 := pipePair()
 		ca, cb := wrap(t, x, a1, alg, nil, l), wrap(t, x, b1, alg, nil, l)
 		hold := make(chan struct{})
@@ -119,18 +119,15 @@ func TestStreamCap(t *testing.T) {
 		} else {
 			transfer(t, ca, cb, payload(1000)) // the frame stays open
 		}
-		if s := x.Stats(); s.Encoders != 1 || x.Available(l) {
-			t.Fatalf("alg %v: %+v available %v", alg, s, x.Available(l))
-		}
-		if !x.Available(compress.Limits{Streams: -1}) || !x.Available(compress.Limits{}) {
-			t.Fatal("unlimited / default must be available")
+		if s := x.Stats(); s.Encoders != 1 || x.Available() {
+			t.Fatalf("alg %v: %+v available %v", alg, s, x.Available())
 		}
 		text := bytes.Repeat([]byte("compressible "), 20000)
 		raw := compressedOn(t, x, alg, text, true, l) // over the cap: passthrough
 		if len(raw) < len(text) {
 			t.Fatalf("alg %v: over the cap compressed %d -> %d", alg, len(text), len(raw))
 		}
-		if got, _, err := decode(t, alg, raw, compress.Limits{}); err != nil || !bytes.Equal(got, text) {
+		if got, _, err := decode(t, alg, raw, compress.StreamLimits{}); err != nil || !bytes.Equal(got, text) {
 			t.Fatalf("alg %v: passthrough decode: %v", alg, err)
 		}
 		if got := plainDecode(t, alg, raw); !bytes.Equal(got, text) {
@@ -141,7 +138,7 @@ func TestStreamCap(t *testing.T) {
 		if alg == compress.Snappy {
 			<-hold
 		}
-		waitFor(t, "the slot", func() bool { return x.Stats().Encoders == 0 })
+		waitFor(t, "the slot", x.Available)
 		if small := compressedOn(t, x, alg, text, true, l); len(small) >= len(text)/4 {
 			t.Fatalf("alg %v: slot not returned (%d bytes)", alg, len(small))
 		}

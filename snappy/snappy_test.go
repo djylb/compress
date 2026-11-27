@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/djylb/compress"
+	"github.com/klauspost/compress/s2"
 )
 
 // The engine's blocks round trip and stay within MaxEncodedLen.
@@ -34,15 +35,23 @@ func TestAlgorithm(t *testing.T) {
 	if a := Algorithm(); a.ID() != compress.Snappy {
 		t.Fatalf("ID %v", a.ID())
 	}
-	if _, err := compress.NewCodecs(true, Algorithm()); err != nil {
+	if _, err := compress.NewCodecs(compress.Config{Low: true}, Algorithm()); err != nil {
 		t.Fatal(err)
 	}
 }
 
 // A copy with zero offset repeats the previous offset only in the extension.
 func TestRejectRepeatOffset(t *testing.T) {
-	block := []byte{9, 0, 'x', 1, 1, 1, 0}
-	if _, err := (Engine{}).Decode(make([]byte, 9), block); err == nil {
-		t.Fatal("repeat offset accepted")
+	for _, block := range [][]byte{
+		{9, 0, 'x', 1, 1, 1, 0},
+		{13, 0, 'x', 1, 1, 21, 0, 0},
+	} {
+		got, err := s2.Decode(nil, block)
+		if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{'x'}, int(block[0]))) {
+			t.Fatalf("invalid S2 fixture %x: %q, %v", block, got, err)
+		}
+		if _, err := (Engine{}).Decode(nil, block); err == nil {
+			t.Fatalf("repeat offset accepted in %x", block)
+		}
 	}
 }

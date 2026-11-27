@@ -38,7 +38,7 @@ func (c *stream) writeSnappy(p []byte) (int, error) {
 			return sent, err
 		}
 	}
-	enc := !c.raw && c.x.acquire(c.lim)
+	enc := !c.raw && c.x.acquire()
 	if enc {
 		defer c.x.release()
 	}

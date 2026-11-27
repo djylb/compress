@@ -14,16 +14,16 @@ func BenchmarkActiveZstdMemory(t *testing.B) {
 		t.Run(strconv.FormatInt(window, 10), func(t *testing.B) {
 			for t.Loop() {
 				func() {
-					l := compress.Limits{SendWindow: window}
+					l := compress.StreamLimits{SendWindow: window}
 					const n = 40
-					x := newCodecs(t)
+					x := newCodecs(t, compress.Config{})
 					p := payload(4 << 20)
 					keep := make([]ends, 0, n)
 					defer func() { cancelAll(keep) }()
 					h0 := heapNow()
 					for range n {
 						a, b := pipePair()
-						ca, cb := wrap(t, x, a, compress.Zstd, nil, l), wrap(t, x, b, compress.Zstd, nil, compress.Limits{})
+						ca, cb := wrap(t, x, a, compress.Zstd, nil, l), wrap(t, x, b, compress.Zstd, nil, compress.StreamLimits{})
 						keep = append(keep, ends{ca, cb})
 						go func() { _, _ = ca.Write(p) }()
 						if _, err := io.ReadFull(cb, make([]byte, 1000)); err != nil {
@@ -43,12 +43,12 @@ func BenchmarkActiveZstdMemory(t *testing.B) {
 
 func TestChurnReturnsResources(t *testing.T) {
 	for _, alg := range tc.Algs() {
-		x := newCodecs(t)
+		x := newCodecs(t, compress.Config{})
 		p := payload(96 << 10)
 		run := func(n int) {
 			for range n {
 				a, b := pipePair()
-				ca, cb := wrap(t, x, a, alg, nil, compress.Limits{}), wrap(t, x, b, alg, nil, compress.Limits{})
+				ca, cb := wrap(t, x, a, alg, nil, compress.StreamLimits{}), wrap(t, x, b, alg, nil, compress.StreamLimits{})
 				transfer(t, ca, cb, p)
 				transfer(t, cb, ca, p[:1000])
 				go func() { _ = ca.CloseWrite() }()

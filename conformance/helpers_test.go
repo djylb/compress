@@ -21,16 +21,16 @@ var errCancelled = errors.New("test: cancelled")
 // first 64 KiB sent through the encoder.
 const judgeBytes = 64 << 10
 
-func newCodecs(tb testing.TB) *compress.Codecs {
+func newCodecs(tb testing.TB, config compress.Config) *compress.Codecs {
 	tb.Helper()
-	x, err := compress.NewCodecs(false, zstdeng.Algorithm(), snappyeng.Algorithm())
+	x, err := compress.NewCodecs(config, zstdeng.Algorithm(), snappyeng.Algorithm())
 	if err != nil {
 		tb.Fatal(err)
 	}
 	return x
 }
 
-func wrap(tb testing.TB, x *compress.Codecs, s compress.Stream, alg compress.Alg, prefix []byte, l compress.Limits) compress.Stream {
+func wrap(tb testing.TB, x *compress.Codecs, s compress.Stream, alg compress.Alg, prefix []byte, l compress.StreamLimits) compress.Stream {
 	tb.Helper()
 	c, err := x.Wrap(s, alg, prefix, l)
 	if err != nil {
@@ -41,14 +41,14 @@ func wrap(tb testing.TB, x *compress.Codecs, s compress.Stream, alg compress.Alg
 
 // tc is the shared codec state of the tests.
 var tc = func() *compress.Codecs {
-	x, err := compress.NewCodecs(false, zstdeng.Algorithm(), snappyeng.Algorithm())
+	x, err := compress.NewCodecs(compress.Config{}, zstdeng.Algorithm(), snappyeng.Algorithm())
 	if err != nil {
 		panic(err)
 	}
 	return x
 }()
 
-func pair(t *testing.T, alg compress.Alg, l compress.Limits) (compress.Stream, compress.Stream) {
+func pair(t *testing.T, alg compress.Alg, l compress.StreamLimits) (compress.Stream, compress.Stream) {
 	t.Helper()
 	a, b := pipePair()
 	return wrap(t, tc, a, alg, nil, l), wrap(t, tc, b, alg, nil, l)
@@ -78,7 +78,7 @@ var waitFor = teststream.WaitFor
 
 // compressedOn returns what a stream of x writes for p, ended with
 // CloseWrite or (end false) cut where it stands.
-func compressedOn(t *testing.T, x *compress.Codecs, alg compress.Alg, p []byte, end bool, l compress.Limits) []byte {
+func compressedOn(t *testing.T, x *compress.Codecs, alg compress.Alg, p []byte, end bool, l compress.StreamLimits) []byte {
 	t.Helper()
 	a, b := pipePair()
 	ca := wrap(t, x, a, alg, nil, l)
@@ -87,12 +87,12 @@ func compressedOn(t *testing.T, x *compress.Codecs, alg compress.Alg, p []byte, 
 
 func compressed(t *testing.T, alg compress.Alg, p []byte, end bool) []byte {
 	t.Helper()
-	return compressedOn(t, tc, alg, p, end, compress.Limits{})
+	return compressedOn(t, tc, alg, p, end, compress.StreamLimits{})
 }
 
 // decode feeds raw to a wrapped stream (half of it as the prefix) and
 // reads it all.
-func decode(t *testing.T, alg compress.Alg, raw []byte, l compress.Limits) ([]byte, *pipeStream, error) {
+func decode(t *testing.T, alg compress.Alg, raw []byte, l compress.StreamLimits) ([]byte, *pipeStream, error) {
 	t.Helper()
 	a, b := pipePair()
 	cb := wrap(t, tc, b, alg, raw[:len(raw)/2], l)

@@ -71,7 +71,7 @@ func (c *stream) writeZstd(p []byte) (int, error) {
 	if c.send < minWindow {
 		return c.writeTiny(p)
 	}
-	if c.state == fRaw && !c.raw && c.x.acquire(c.lim) {
+	if c.state == fRaw && !c.raw && c.x.acquire() {
 		if err := c.endFrame(); err != nil {
 			c.x.release()
 			return 0, err
@@ -81,7 +81,7 @@ func (c *stream) writeZstd(p []byte) (int, error) {
 		}
 	}
 	if c.state == fNone {
-		if !c.raw && c.x.acquire(c.lim) {
+		if !c.raw && c.x.acquire() {
 			if err := c.openEnc(); err != nil {
 				return 0, err
 			}

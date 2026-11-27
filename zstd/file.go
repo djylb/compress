@@ -19,6 +19,10 @@ import (
 // decoder memory is bounded by it and not by the sender.
 const FileWindow = 8 << 20
 
+// DefaultFileLimit is the decoded content limit in bytes used by DecodeFile
+// when its limit is zero.
+const DefaultFileLimit = 64 << 20
+
 // EncodeFile is b as one zstd frame (content size and checksum in it).
 func EncodeFile(b []byte) []byte {
 	if len(b) == 0 {
@@ -38,9 +42,14 @@ func EncodeFile(b []byte) []byte {
 var ErrFileTooLarge = errors.New("zstd: decoded file too large")
 
 // DecodeFile decodes the zstd frames read from r, at most limit bytes of
-// content (larger: ErrFileTooLarge, nothing kept). A malformed or truncated
-// input, or a window past FileWindow, is an error.
+// content. Zero uses DefaultFileLimit and a negative limit allows unlimited
+// output. Exceeding the content limit returns ErrFileTooLarge and no content.
+// Malformed or truncated input and windows past FileWindow are errors at
+// any limit.
 func DecodeFile(r io.Reader, limit int64) ([]byte, error) {
+	if limit == 0 {
+		limit = DefaultFileLimit
+	}
 	// The memory bound is only a guard for the decoder (it is also its
 	// smallest window): the content bound is checked on what is read.
 	br := bufio.NewReader(r)
@@ -57,14 +66,14 @@ func DecodeFile(r io.Reader, limit int64) ([]byte, error) {
 	}
 	defer d.Close()
 	var content io.Reader = d
-	if limit < math.MaxInt64 {
+	if limit > 0 && limit < math.MaxInt64 {
 		content = io.LimitReader(d, limit+1)
 	}
 	b, err := io.ReadAll(content)
 	switch {
 	case err != nil:
 		return nil, fmt.Errorf("zstd: %w", err)
-	case int64(len(b)) > limit:
+	case limit > 0 && int64(len(b)) > limit:
 		return nil, ErrFileTooLarge
 	}
 	return b, nil

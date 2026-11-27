@@ -2,8 +2,10 @@ package compress
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"testing"
+	"testing/synctest"
 )
 
 // TestIdleStreamsHoldNoCodec: 1000 live streams that carried data both
@@ -16,11 +18,11 @@ func TestIdleStreamsHoldNoCodec(t *testing.T) {
 	const n = 1000
 	for _, alg := range tc.Algs() {
 		p := payload(40 << 10)
-		x, _ := testCodecs(t, false)
+		x, _ := testCodecs(t, Config{})
 		keep := make([]ends, 0, n)
 		for range n {
 			a, b := pipePair()
-			ca, cb := mustWrap(t, x, a, alg, nil, Limits{}), mustWrap(t, x, b, alg, nil, Limits{})
+			ca, cb := mustWrap(t, x, a, alg, nil, StreamLimits{}), mustWrap(t, x, b, alg, nil, StreamLimits{})
 			go func() { _, _ = io.Copy(io.Discard, cb) }() // live readers, as a relay has
 			go func() { _, _ = io.Copy(io.Discard, ca) }()
 			_, _ = ca.Write(p)
@@ -45,18 +47,18 @@ func TestIdleStreamsHoldNoCodec(t *testing.T) {
 // TestSweep: a frame ends only after a whole sweep generation without
 // writes; the stream goes on in a new frame and the peer reads it all.
 func TestSweep(t *testing.T) {
-	x, _ := testCodecs(t, false)
+	x, _ := testCodecs(t, Config{})
 	a, b := pipePair()
-	ca, cb := mustWrap(t, x, a, Zstd, nil, Limits{}), mustWrap(t, x, b, Zstd, nil, Limits{})
+	ca, cb := mustWrap(t, x, a, Zstd, nil, StreamLimits{}), mustWrap(t, x, b, Zstd, nil, StreamLimits{})
 	got := make(chan []byte)
 	go func() { r, _ := io.ReadAll(cb); got <- r }()
 	text := bytes.Repeat([]byte("abc "), 1000)
 	_, _ = ca.Write(text)
-	x.Sweep(nil, Limits{})
-	x.Sweep(nil, Limits{})
+	x.Sweep(nil)
+	x.Sweep(nil)
 	_, _ = ca.Write(text) // active again before two whole generations passed
-	x.Sweep(nil, Limits{})
-	x.Sweep(nil, Limits{})
+	x.Sweep(nil)
+	x.Sweep(nil)
 	if s := x.Stats(); s.Open != 1 || s.Encoders != 1 {
 		t.Fatalf("an active frame ended: %+v", s)
 	}
@@ -75,7 +77,7 @@ func TestSweep(t *testing.T) {
 	ca.Cancel(errCancelled)
 	// Cancel drops an open frame from the sweeper's set.
 	a, b = pipePair()
-	ca = mustWrap(t, x, a, Zstd, nil, Limits{})
+	ca = mustWrap(t, x, a, Zstd, nil, StreamLimits{})
 	go func() { _, _ = io.Copy(io.Discard, b) }()
 	_, _ = ca.Write(text)
 	ca.Cancel(errCancelled)
@@ -86,20 +88,20 @@ func TestSweep(t *testing.T) {
 
 // TestSweepSpawn: the frame ends of a sweep are handed to spawn.
 func TestSweepSpawn(t *testing.T) {
-	x, _ := testCodecs(t, false)
+	x, _ := testCodecs(t, Config{})
 	a, b := pipePair()
-	ca := mustWrap(t, x, a, Zstd, nil, Limits{})
+	ca := mustWrap(t, x, a, Zstd, nil, StreamLimits{})
 	go func() { _, _ = io.Copy(io.Discard, b) }()
 	_, _ = ca.Write([]byte("x"))
 	var spawned []func()
 	spawn := func(f func()) { spawned = append(spawned, f) }
 	for range 3 {
-		x.Sweep(spawn, Limits{})
+		x.Sweep(spawn)
 	}
 	if len(spawned) != 1 || x.Stats().Open != 1 {
 		t.Fatalf("spawned %d, %+v", len(spawned), x.Stats())
 	}
-	x.Sweep(spawn, Limits{}) // an end already queued is not queued again
+	x.Sweep(spawn) // an end already queued is not queued again
 	if len(spawned) != 1 {
 		t.Fatalf("queued again: %d", len(spawned))
 	}
@@ -114,26 +116,43 @@ func TestSweepSpawn(t *testing.T) {
 // writes ([idle, 1.5·idle) with a sweep every idle/2), never on idleness
 // with Idle -1.
 func TestIdleTiming(t *testing.T) {
-	x, _ := testCodecs(t, false)
-	a, b := pipePair()
-	ca := mustWrap(t, x, a, Zstd, nil, Limits{})
-	go func() { _, _ = io.Copy(io.Discard, b) }()
-	_, _ = ca.Write([]byte("x"))
-	for range 5 {
-		x.Sweep(nil, Limits{Idle: -1})
+	for _, cfg := range []Config{{}, {Idle: -1}} {
+		x, _ := testCodecs(t, cfg)
+		a, b := pipePair()
+		ca := mustWrap(t, x, a, Zstd, nil, StreamLimits{})
+		go func() { _, _ = io.Copy(io.Discard, b) }()
+		_, _ = ca.Write([]byte("x"))
+		x.Sweep(nil)
+		x.Sweep(nil)
+		if x.Stats().Open != 1 {
+			t.Fatal("ended after less than two generations")
+		}
+		x.Sweep(nil)
+		if s := x.Stats(); (s.Open == 0) != (cfg.Idle >= 0) {
+			t.Fatalf("after two whole generations with idle %v: %+v", cfg.Idle, s)
+		}
+		ca.Cancel(errCancelled)
 	}
-	if x.Stats().Open != 1 {
-		t.Fatal("Idle -1 ended the frame")
-	}
-	_, _ = ca.Write([]byte("x"))
-	x.Sweep(nil, Limits{})
-	x.Sweep(nil, Limits{})
-	if x.Stats().Open != 1 {
-		t.Fatal("ended after less than two generations")
-	}
-	x.Sweep(nil, Limits{})
-	if x.Stats().Open != 0 {
-		t.Fatal("not ended after two whole generations")
-	}
-	ca.Cancel(errCancelled)
+}
+
+func TestRunSweeper(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x, _ := testCodecs(t, Config{})
+		a, b := pipePair()
+		ca := mustWrap(t, x, a, Zstd, nil, StreamLimits{})
+		defer ca.Cancel(errCancelled)
+		go func() { _, _ = io.Copy(io.Discard, b) }()
+		if _, err := ca.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		x.RunSweeper(ctx, func(f func()) {
+			f()
+			cancel()
+		})
+		if g, stats := x.gen.Load(), x.Stats(); g != 3 || stats.Open != 0 || stats.Encoders != 0 {
+			t.Fatalf("after %d sweeps: %+v", g, stats)
+		}
+	})
 }

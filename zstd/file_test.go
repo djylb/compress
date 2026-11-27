@@ -43,7 +43,7 @@ func TestFileEdges(t *testing.T) {
 		if err != nil || !bytes.Equal(got, c) {
 			t.Fatalf("%d bytes: %v", n, err)
 		}
-		if n > 0 {
+		if n > 1 {
 			if _, err := DecodeFile(bytes.NewReader(EncodeFile(c)), int64(n-1)); !errors.Is(err, ErrFileTooLarge) {
 				t.Fatalf("%d bytes past the bound: %v", n, err)
 			}
@@ -57,14 +57,11 @@ func TestFileEdges(t *testing.T) {
 func TestFileBounds(t *testing.T) {
 	// Raw block containing one byte in a frame with a 64 KiB window.
 	frame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0x30, 9, 0, 0, 'x'}
-	for _, limit := range []int64{1, math.MaxInt64} {
+	for _, limit := range []int64{-1, 0, 1, math.MaxInt64} {
 		got, err := DecodeFile(bytes.NewReader(frame), limit)
 		if string(got) != "x" || err != nil {
 			t.Fatalf("limit %d: %q %v", limit, got, err)
 		}
-	}
-	if _, err := DecodeFile(bytes.NewReader(frame), 0); !errors.Is(err, ErrFileTooLarge) {
-		t.Fatal(err)
 	}
 	for _, wire := range [][]byte{nil, []byte("bad")} {
 		if _, err := DecodeFile(bytes.NewReader(wire), math.MaxInt64); err == nil {

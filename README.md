@@ -19,7 +19,7 @@ go get github.com/djylb/compress/snappy  # snappy engine
 Make one `Codecs` per process and share it between all streams:
 
 ```go
-codecs, err := compress.NewCodecs(compress.LowMemory(totalMemory),
+codecs, err := compress.NewCodecs(compress.Config{Low: compress.LowMemory(totalMemory)},
 	zstd.Algorithm(), snappy.Algorithm())
 if err != nil {
 	return err
@@ -29,7 +29,7 @@ if err != nil {
 alg := codecs.Choose(configured, peerAlgs) // configured may be nil
 // Send alg in the handshake. The other endpoint verifies it offered alg
 // (or accepts None), then passes the received number to Wrap.
-limits := compress.Limits{PeerWindow: peerDeclaredWindow}
+limits := compress.StreamLimits{PeerWindow: peerDeclaredWindow}
 
 s, err := codecs.Wrap(stream, alg, nil, limits) // an empty prefix preserves identity for None
 ```
@@ -55,6 +55,8 @@ Use Cancel to interrupt it if the peer stops reading. Write reports plaintext
 accepted by the encoder or by complete framed writes. After a compressed
 write fails, `CloseWrite` still sends FIN if the write direction is open.
 Subsequent `Write`, `CloseWrite` and `Close` calls return the first write error.
+All `Codecs` methods are safe for concurrent use. See the `Stream` type
+documentation for the transport and wrapper concurrency contract.
 
 ## Negotiation
 
@@ -65,7 +67,8 @@ first of `want` that both sides support, or, with `want` empty, the first
 lean algorithm of the peer's offer in the low-memory mode and otherwise the
 peer's first supported one; `None` when nothing is common. `Common`
 intersects several offers. The numbers `Zstd` (1) and `Snappy` (2) are the
-ones for your protocol to carry. For example, if the deciding endpoint prefers
+ones for your protocol to carry. The application protocol defines reserved
+numbers and extension ranges. If the deciding endpoint prefers
 zstd and the other prefers snappy, and both offer both, the deciding endpoint
 sends 1. Both endpoints then use zstd.
 
@@ -77,42 +80,45 @@ skippable frames, single-segment frames and checksums are handled.
 
 ## Limits and sweeping
 
-`Limits` is passed to `Wrap` (and to `Available`, `DeclaredWindow`,
-`Sweep` and `SweepPeriod`). A zero field takes its default, a negative one
-means unlimited.
+`NewCodecs` takes the process-wide `Config`. `Wrap` takes a
+`StreamLimits` for that stream. Numeric fields take their defaults at zero.
+A negative value lifts the corresponding limit. All window fields use
+`int64` and count bytes, with an implementation ceiling of 512 MiB.
 
-| Field        | Meaning                                                              | Default                    |
-|--------------|----------------------------------------------------------------------|----------------------------|
-| `MaxWindow`  | bounds the receive window to declare (`DeclaredWindow`)               | 8 MiB, 64 KiB in low mode  |
-| `MaxRatio`   | output beyond 16 MiB + input × ratio is an error                      | 4096                       |
-| `SendWindow` | zstd window sent; unlimited is the peer's declaration                 | 64 KiB                     |
-| `Streams`    | frames holding an encoder at once                                     | 256, 32 in low mode        |
-| `Idle`       | time without writes before a zstd frame ends; unlimited never ends it | 1 s                        |
-| `PeerWindow` | the window the peer declared; bounds every zstd frame sent                 | none                       |
-| `RecvWindow` | the window this end declared: the hard limit of frames received       | `DeclaredWindow`           |
+| Field                     | Meaning                                               | Default                             |
+| ------------------------- | ----------------------------------------------------- | ----------------------------------- |
+| `Config.Low`              | Enable low-memory mode                                | `false`                             |
+| `Config.Streams`          | Number of frames that can hold an encoder at once     | 256, or 32 in low-memory mode       |
+| `Config.MaxWindow`        | Receive window to declare, at most 64 KiB in low mode | 8 MiB, or 64 KiB in low-memory mode |
+| `Config.Idle`             | Idle time before a zstd frame ends                    | 1 s                                 |
+| `StreamLimits.PeerWindow` | The peer's receive window, which bounds frames sent   | No peer limit                       |
+| `StreamLimits.RecvWindow` | Hard limit on the window of frames received           | `codecs.DeclaredWindow()`           |
+| `StreamLimits.SendWindow` | Local window limit for frames sent                    | 64 KiB                              |
+| `StreamLimits.MaxRatio`   | Output beyond 16 MiB + input × ratio is an error      | 4096                                |
+| `StreamLimits.Idle`       | Idle time for this stream                             | `Config.Idle`                       |
 
-A window is declared to the peer once per session (`DeclaredWindow`), and
-the peer passes it as its `PeerWindow`; the receiver enforces it exactly on
-every zstd frame it reads, up to the implementation ceiling of 512 MiB.
-Snappy uses 64 KiB plaintext chunks independently of session windows.
+Declare `codecs.DeclaredWindow()` to the peer once per session. The peer
+passes it as its `PeerWindow`, and the receiver enforces the declared value
+on every zstd frame it reads. If a session declares a different value,
+pass it as `RecvWindow` on that receiver. Snappy uses 64 KiB plaintext
+chunks independently of session windows.
 
-A stream with zero Idle inherits the sweep setting. A negative stream Idle disables idle ends. Positive durations round up to whole sweep periods, with a 50 ms minimum period. A negative process Idle disables all idle ends.
-
-A zstd frame stays open while its stream writes. To end idle frames, run
-one loop per process, not one goroutine per stream:
+Positive idle durations round up to whole sweep periods, with a 50 ms
+minimum period. Negative `Config.Idle` disables idle frame ends and stall
+resets for all streams. Negative `StreamLimits.Idle` disables them for that
+stream. Start one sweeper per `Codecs` and cancel its context to stop it.
 
 ```go
-for {
-	time.Sleep(compress.SweepPeriod(limits))
-	codecs.Sweep(func(f func()) { go f() }, limits)
-}
+go codecs.RunSweeper(ctx, func(f func()) { go f() })
 ```
 
-`Sweep` advances a generation counter and ends the frames of the streams
-that were idle for the configured number of whole periods. Ending a frame writes to the stream, which may
-wait for flow control, so each end is handed to the `spawn` function (nil
-runs it in `Sweep`). `Sweep` also resets the streams whose received frame
-waited continuously on the transport for three rounded stream idle intervals (at least six sweep periods). Disabling idle ends also disables this reset. Configure the receiving idle interval to cover the peer idle interval.
+If the application already runs a periodic loop, call `codecs.Sweep(spawn)`
+every `codecs.SweepPeriod()`. Ending a frame writes to the stream and can
+wait for flow control. The sweeper hands each end to `spawn`, or runs it
+inline when `spawn` is nil. `Sweep` also resets a received frame that waits
+continuously on the transport for three rounded stream idle intervals
+(at least six sweep periods). Set the receiving idle interval to cover the
+peer's idle interval.
 
 ## Memory
 
@@ -130,11 +136,11 @@ waited continuously on the transport for three rounded stream idle intervals (at
 - Adaptive skip: if the writes (Snappy chunks) through the first 64 KiB boundary
   compress to 95% or more of their size, the direction is passthrough for
   good. Receivers read passthrough frames like any others.
-- The low-memory mode (`NewCodecs(true, ...)`) prefers the lean algorithm,
+- The low-memory mode (`Config{Low: true}`) prefers the lean algorithm,
   defaults to fewer encoders and declares a 64 KiB window. `LowMemory(total)`
   tells whether a machine with that much memory (0 = unknown) is below
   `LowMemoryTotal` (1 GiB), and `MemLimit(total)` suggests a soft memory
-  limit for it (`MemLimitPercent` of the total).
+  limit for it (`MemLimitPercent` of the total). These helpers are advisory.
 
 ## Engines
 
@@ -171,16 +177,23 @@ Register an engine with `compress.NewZstd(engine)` or
 `compress.NewSnappy(engine)` and pass the result to `NewCodecs`. The modules
 `github.com/djylb/compress/zstd` and `github.com/djylb/compress/snappy`
 provide the engines; the zstd module
-also has `EncodeFile` and `DecodeFile` for whole files (one frame, content
-size and checksum, a bounded decoder window and output).
+also has `EncodeFile` and `DecodeFile` for whole files. The encoder writes
+one frame with a content size and checksum. The decoder enforces
+`FileWindow` and an output limit in bytes. A zero output limit uses
+`DefaultFileLimit` (64 MiB) and a negative one allows unlimited output.
 
 ## Layout and tests
 
-The repository is four modules joined by a `go.work`: the core (standard
-library only, checked by `deps_test.go`, tested with fake engines), the two
-engine modules, and `conformance`, whose tests run the real engines and
-check interoperability with other zstd and snappy implementations. Run the
-tests of each module from its directory inside the workspace.
+The repository has four modules. The standard-library-only core is tested
+with fake engines. The two engine modules supply codecs, and the
+`conformance` module tests the real engines and their interoperability.
+Run `GOWORK=off go test -race -count=1 -timeout 30s ./...` in each module,
+or create an optional local workspace at the root and test all four together.
+
+```sh
+go work init . ./zstd ./snappy ./conformance
+go test -race -count=1 -timeout 30s ./... ./zstd/... ./snappy/... ./conformance/...
+```
 
 ## License
 

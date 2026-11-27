@@ -17,7 +17,12 @@ profile.cov
 # Dependency directories (remove the comment below to include it)
 # vendor/
 
-# Go workspace file
+# Local Go workspace
+/go.work
+/go.work.sum
+
+# macOS
+.DS_Store
 
 # env file
 .env

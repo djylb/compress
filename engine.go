@@ -6,7 +6,8 @@ import (
 )
 
 // Alg is the number of an algorithm on the wire; None (0) is no
-// compression. Zstd and Snappy are the two this package frames.
+// compression. Zstd and Snappy are the two this package frames. The
+// application's protocol defines any reserved numbers and extension ranges.
 type Alg uint64
 
 // The algorithms. Their numbers are the ones the peers exchange, so the

@@ -60,6 +60,12 @@ linters:
       require-specific: true
   exclusions:
     rules:
+      # These local links are used before release. In workspace mode this
+      # linter can report a nested module's diagnostic against go.mod.
+      - path: '(^|/)go\.mod$'
+        linters:
+          - gomoddirectives
+        text: '^local replacement are not allowed: github\.com/djylb/compress(/(snappy|zstd))?$'
       # Fieldalignment checks struct size. For pointer-byte reports,
       # fields keep their order of meaning.
       - linters:

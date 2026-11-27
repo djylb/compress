@@ -9,8 +9,14 @@ import (
 	"sync/atomic"
 )
 
-// Stream is the transport of a compressed stream: an ordered byte stream
-// with a half-close and an abort carrying a cause.
+// Stream is an ordered byte stream with a half-close and an abort carrying
+// a cause. The transport passed to Wrap must allow Read and Write to run
+// concurrently and Close and Cancel to race with I/O and each other.
+// CloseWrite must allow concurrent Read and Cancel.
+// Both Close and Cancel must unblock pending I/O. Wrap serializes its
+// compressed reads and writes independently, and serializes CloseWrite
+// with writes. When alg is None, the transport's own concurrency rules
+// apply to reads, writes and CloseWrite.
 type Stream interface {
 	io.Reader
 	io.Writer
@@ -51,10 +57,11 @@ const (
 // it, both directions independently. prefix are compressed bytes already
 // read from s: they are decoded before s is read. Every Write is flushed (a
 // zstd block or snappy chunks) before it returns; a zstd frame stays open
-// while the stream writes and ends after Limits.Idle without writes (see
-// Sweep), on CloseWrite or Close; Cancel drops the codecs at once. alg must
-// be Supported (else ErrUnsupported); None returns s unchanged when prefix is empty. Wrap copies prefix.
-func (x *Codecs) Wrap(s Stream, alg Alg, prefix []byte, l Limits) (Stream, error) {
+// while the stream writes and ends after the configured idle time (see
+// Codecs.Sweep), on CloseWrite or Close. Cancel drops the codecs at once.
+// Pass a supported algorithm or None. None returns s unchanged when prefix
+// is empty. Wrap copies prefix.
+func (x *Codecs) Wrap(s Stream, alg Alg, prefix []byte, l StreamLimits) (Stream, error) {
 	if alg != None && !x.Supported(alg) {
 		return nil, fmt.Errorf("%w: %v", ErrUnsupported, alg)
 	}
@@ -64,7 +71,11 @@ func (x *Codecs) Wrap(s Stream, alg Alg, prefix []byte, l Limits) (Stream, error
 	if alg == None {
 		return s, nil
 	}
-	c := &stream{s: s, x: x, alg: alg, lim: l, send: sendWindow(l), recv: x.recvWindow(l)}
+	c := &stream{
+		s: s, x: x, alg: alg,
+		send: sendWindow(l), recv: x.recvWindow(l),
+		maxRatio: l.MaxRatio, idlePeriods: x.streamIdlePeriods(l.Idle),
+	}
 	c.out.w = s
 	c.in.r = s
 	c.zf.src = src{c}
@@ -114,31 +125,32 @@ func (s *prefixStream) Cancel(cause error) {
 // (rmu) are independent; the fields are ordered for size, each marked with
 // the lock that guards it (w, r) or atomic.
 type stream struct {
-	enc      ZstdEncoder // w: fEnc only
-	werr     error
-	probeErr error
-	rerr     error         // r
-	s        Stream        // the transport
-	dec      *zdec         // r: zstd, inside a frame only
-	x        *Codecs       //
-	in       counter       // r
-	out      wcounter      // w
-	sc       snappyDec     // r: snappy, the chunk being served
-	zf       zframe        // r: zstd frame parser
-	lim      Limits        //
-	encIn    int64         // w: bytes through the encoder, for the adaptive skip
-	encOut   int64         // w: their compressed size
-	alg      Alg           //
-	got      int64         // r: decompressed bytes
-	rframe   int64         // r: zstd frames received
-	recv     uint64        // hard limit of frames received
-	waiting  atomic.Uint64 // generation + 1 while waiting for bytes inside a zstd frame
-	send     uint64        // largest window sent
-	lastGen  atomic.Uint64 // sweep generation of the last write
-	state    int           // w: frame state
-	frames   int64         // w: zstd frames sent
-	rmu      sync.Mutex
-	wmu      sync.Mutex
+	enc         ZstdEncoder // w: fEnc only
+	werr        error
+	probeErr    error
+	rerr        error         // r
+	s           Stream        // the transport
+	dec         *zdec         // r: zstd, inside a frame only
+	x           *Codecs       //
+	in          counter       // r
+	out         wcounter      // w
+	sc          snappyDec     // r: snappy, the chunk being served
+	zf          zframe        // r: zstd frame parser
+	maxRatio    int64         // read-side ratio limit
+	idlePeriods uint64        // whole sweeps of idleness before ending a frame
+	encIn       int64         // w: bytes through the encoder, for the adaptive skip
+	encOut      int64         // w: their compressed size
+	alg         Alg           //
+	got         int64         // r: decompressed bytes
+	rframe      int64         // r: zstd frames received
+	recv        uint64        // hard limit of frames received
+	waiting     atomic.Uint64 // generation + 1 while waiting for bytes inside a zstd frame
+	send        uint64        // largest window sent
+	lastGen     atomic.Uint64 // sweep generation of the last write
+	state       int           // w: frame state
+	frames      int64         // w: zstd frames sent
+	rmu         sync.Mutex
+	wmu         sync.Mutex
 
 	cancel atomic.Bool // Cancel (or a stall reset): no frame end to write
 	closed atomic.Bool // Close or Cancel: drop the encoder on exit
@@ -274,11 +286,11 @@ func (c *stream) dropEnc() {
 }
 
 // idleEnd rechecks activity after acquiring the write lock.
-func (c *stream) idleEnd(g uint64, l Limits) {
+func (c *stream) idleEnd(g uint64) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	defer c.ending.Store(false)
-	if c.idleDue(g, l) && !c.closed.Load() && !c.wended {
+	if c.idleDue(g) && !c.closed.Load() && !c.wended {
 		_ = c.writeError(c.endFrame())
 	}
 }
@@ -416,7 +428,7 @@ func (c *stream) Read(p []byte) (int, error) {
 		n, err = c.sc.Read(p)
 	}
 	c.got += int64(n)
-	if exceedsRatio(c.got, c.in.n, c.lim.MaxRatio) {
+	if exceedsRatio(c.got, c.in.n, c.maxRatio) {
 		return 0, c.fail(errors.New("compression ratio exceeded"))
 	}
 	switch {
@@ -448,23 +460,8 @@ func (c *stream) fail(cause error) error {
 	return c.rerr
 }
 
-func (c *stream) idleDue(g uint64, l Limits) bool {
-	periods := c.idlePeriods(l)
-	return periods != 0 && c.lastGen.Load()+periods < g
-}
-
-func (c *stream) idlePeriods(l Limits) uint64 {
-	if idleOf(l) == 0 {
-		return 0
-	}
-	duration := c.lim.Idle
-	if duration == 0 {
-		duration = idleOf(l)
-	}
-	if duration <= 0 {
-		return 0
-	}
-	return 1 + uint64((duration-1)/SweepPeriod(l))
+func (c *stream) idleDue(g uint64) bool {
+	return c.idlePeriods != 0 && c.lastGen.Load()+c.idlePeriods < g
 }
 
 func exceedsRatio(plain, wire, limit int64) bool {

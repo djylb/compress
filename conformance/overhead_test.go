@@ -25,7 +25,7 @@ func jsonish(n int) []byte {
 func sendAll(t *testing.T, alg compress.Alg, data []byte, ws int) (int, time.Duration) {
 	t.Helper()
 	a, b := pipePair()
-	ca := wrap(t, tc, a, alg, nil, compress.Limits{})
+	ca := wrap(t, tc, a, alg, nil, compress.StreamLimits{})
 	cnt := make(chan int)
 	go func() { r, _ := io.ReadAll(b); cnt <- len(r) }()
 	t0 := time.Now()
@@ -111,7 +111,7 @@ func BenchmarkSmallWriteCPU(b *testing.B) {
 	for _, size := range []int{1, 80, 256, 4096} {
 		b.Run(strconv.Itoa(size), func(b *testing.B) {
 			s := &sink{}
-			c, err := tc.Wrap(s, compress.Zstd, nil, compress.Limits{})
+			c, err := tc.Wrap(s, compress.Zstd, nil, compress.StreamLimits{})
 			if err != nil {
 				b.Fatal(err)
 			}

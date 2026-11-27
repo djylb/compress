@@ -49,12 +49,12 @@ func TestChoose(t *testing.T) {
 		{[]Alg{unknown, Snappy}, []Alg{unknown, Snappy}, false, Snappy},
 		{[]Alg{None}, []Alg{None, Zstd}, false, None},
 	} {
-		x, _ := testCodecs(t, c.low)
+		x, _ := testCodecs(t, Config{Low: c.low})
 		if g := x.Choose(c.want, c.peer); g != c.got {
 			t.Errorf("Choose(%v, %v, low %v) = %v, want %v", c.want, c.peer, c.low, g, c.got)
 		}
 	}
-	low, _ := testCodecs(t, true)
+	low, _ := testCodecs(t, Config{Low: true})
 	if a := low.Algs(); !slices.Equal(a, []Alg{Snappy, Zstd}) {
 		t.Fatalf("low Algs %v", a)
 	}
@@ -81,31 +81,31 @@ func TestRegistry(t *testing.T) {
 	if z.ID() != Zstd || s.ID() != Snappy {
 		t.Fatal("IDs")
 	}
-	sz, _ := testCodecs(t, false, s, z) // snappy registered first
+	sz, _ := testCodecs(t, Config{}, s, z) // snappy registered first
 	if a := sz.Algs(); !slices.Equal(a, []Alg{Snappy, Zstd}) {
 		t.Fatalf("Algs %v", a)
 	}
 	if g := sz.Choose(nil, []Alg{Zstd, Snappy}); g != Zstd { // the peer's order decides
 		t.Fatalf("Choose = %v", g)
 	}
-	only, _ := testCodecs(t, true, z)
+	only, _ := testCodecs(t, Config{Low: true}, z)
 	if only.Supported(Snappy) || !only.Low() || only.Choose(nil, []Alg{Snappy, Zstd}) != Zstd {
 		t.Fatal("zstd only")
 	}
-	empty, err := NewCodecs(false)
+	empty, err := NewCodecs(Config{})
 	if err != nil || len(empty.Algs()) != 0 || empty.Choose(nil, []Alg{Zstd}) != None {
 		t.Fatalf("no algorithms: %v", err)
 	}
-	if _, err := NewCodecs(false, z, z); err == nil {
+	if _, err := NewCodecs(Config{}, z, z); err == nil {
 		t.Fatal("algorithm registered twice")
 	}
-	if _, err := NewCodecs(false, Algorithm{}); err == nil {
+	if _, err := NewCodecs(Config{}, Algorithm{}); err == nil {
 		t.Fatal("zero Algorithm taken")
 	}
-	if _, err := NewCodecs(false, NewZstd(nil)); err == nil {
+	if _, err := NewCodecs(Config{}, NewZstd(nil)); err == nil {
 		t.Fatal("nil engine taken")
 	}
-	if _, err := NewCodecs(false, NewSnappy(nil)); err == nil {
+	if _, err := NewCodecs(Config{}, NewSnappy(nil)); err == nil {
 		t.Fatal("nil engine taken")
 	}
 	if None.String() != "none" || Zstd.String() != "zstd" || Snappy.String() != "snappy" || Alg(7).String() != "alg(7)" {
@@ -114,57 +114,64 @@ func TestRegistry(t *testing.T) {
 }
 
 func TestLimitDefaults(t *testing.T) {
-	low, _ := testCodecs(t, true)
+	low, _ := testCodecs(t, Config{Low: true})
 	for _, c := range []struct {
-		l    Limits
-		high uint64
-		low  uint64
+		w    int64
+		high int64
+		low  int64
 	}{
-		{Limits{}, DefaultMaxWindow, DefaultMaxWindowLow},
-		{Limits{MaxWindow: 32 << 10}, 32 << 10, 32 << 10},
-		{Limits{MaxWindow: 1 << 20}, 1 << 20, DefaultMaxWindowLow},
-		{Limits{MaxWindow: -1}, maxDeclaredWindow, DefaultMaxWindowLow},
-		{Limits{MaxWindow: 1 << 40}, maxDeclaredWindow, DefaultMaxWindowLow},
+		{0, DefaultMaxWindow, DefaultMaxWindowLow},
+		{32 << 10, 32 << 10, 32 << 10},
+		{1 << 20, 1 << 20, DefaultMaxWindowLow},
+		{-1, maxDeclaredWindow, DefaultMaxWindowLow},
+		{1 << 40, maxDeclaredWindow, DefaultMaxWindowLow},
 	} {
-		if g, l := tc.DeclaredWindow(c.l), low.DeclaredWindow(c.l); g != c.high || l != c.low {
-			t.Errorf("%+v: declared %d (low %d), want %d (%d)", c.l, g, l, c.high, c.low)
+		x, _ := testCodecs(t, Config{MaxWindow: c.w})
+		lx, _ := testCodecs(t, Config{Low: true, MaxWindow: c.w})
+		if g, l := x.DeclaredWindow(), lx.DeclaredWindow(); g != c.high || l != c.low {
+			t.Errorf("%d: declared %d (low %d), want %d (%d)", c.w, g, l, c.high, c.low)
 		}
 	}
-	if tc.recvWindow(Limits{}) != DefaultMaxWindow || tc.recvWindow(Limits{RecvWindow: 5}) != 5 {
+	if tc.recvWindow(StreamLimits{}) != DefaultMaxWindow || low.recvWindow(StreamLimits{}) != DefaultMaxWindowLow ||
+		tc.recvWindow(StreamLimits{RecvWindow: 5}) != 5 || low.recvWindow(StreamLimits{RecvWindow: -1}) != maxDeclaredWindow {
 		t.Fatal("recvWindow")
 	}
 	for _, c := range []struct {
-		l Limits
+		l StreamLimits
 		w uint64
 	}{
-		{Limits{}, DefaultSendWindow},
-		{Limits{SendWindow: 1 << 20}, 1 << 20},
-		{Limits{PeerWindow: 8 << 10}, 8 << 10},
-		{Limits{SendWindow: 4 << 10, PeerWindow: 8 << 10}, 4 << 10},
-		{Limits{SendWindow: -1}, DefaultMaxWindow}, // unlimited, none declared
-		{Limits{SendWindow: -1, PeerWindow: 1 << 20}, 1 << 20},
-		{Limits{SendWindow: -1, PeerWindow: 1 << 40}, maxDeclaredWindow},
+		{StreamLimits{}, DefaultSendWindow},
+		{StreamLimits{SendWindow: 1 << 20}, 1 << 20},
+		{StreamLimits{PeerWindow: 8 << 10}, 8 << 10},
+		{StreamLimits{SendWindow: 4 << 10, PeerWindow: 8 << 10}, 4 << 10},
+		{StreamLimits{SendWindow: -1}, maxDeclaredWindow},
+		{StreamLimits{SendWindow: -1, PeerWindow: -1}, maxDeclaredWindow},
+		{StreamLimits{PeerWindow: -1}, DefaultSendWindow},
+		{StreamLimits{SendWindow: 1 << 40}, maxDeclaredWindow},
+		{StreamLimits{SendWindow: -1, PeerWindow: 1 << 20}, 1 << 20},
+		{StreamLimits{SendWindow: -1, PeerWindow: 1 << 40}, maxDeclaredWindow},
 	} {
 		if g := sendWindow(c.l); g != c.w {
 			t.Errorf("%+v: send window %d, want %d", c.l, g, c.w)
 		}
 	}
 	for _, c := range []struct {
-		l      Limits
+		config Config
 		idle   time.Duration
 		period time.Duration
 	}{
-		{Limits{}, DefaultIdle, DefaultIdle / 2},
-		{Limits{Idle: 2 * time.Second}, 2 * time.Second, time.Second},
-		{Limits{Idle: time.Nanosecond}, time.Nanosecond, minSweepPeriod},
-		{Limits{Idle: 10 * time.Millisecond}, 10 * time.Millisecond, minSweepPeriod},
-		{Limits{Idle: -1}, 0, idleOffRecheck},
+		{Config{}, DefaultIdle, DefaultIdle / 2},
+		{Config{Idle: 2 * time.Second}, 2 * time.Second, time.Second},
+		{Config{Idle: time.Nanosecond}, time.Nanosecond, minSweepPeriod},
+		{Config{Idle: 10 * time.Millisecond}, 10 * time.Millisecond, minSweepPeriod},
+		{Config{Idle: -1}, -1, idleOffRecheck},
 	} {
-		if g := idleOf(c.l); g != c.idle {
-			t.Errorf("%+v: idle %v", c.l, g)
+		x, _ := testCodecs(t, c.config)
+		if g := x.idleTime(); g != c.idle {
+			t.Errorf("%+v: idle %v", c.config, g)
 		}
-		if g := SweepPeriod(c.l); g != c.period {
-			t.Errorf("%+v: period %v", c.l, g)
+		if g := x.SweepPeriod(); g != c.period {
+			t.Errorf("%+v: period %v", c.config, g)
 		}
 	}
 	if n, ok := value(0, 7); n != 7 || !ok {
@@ -179,52 +186,49 @@ func TestLimitDefaults(t *testing.T) {
 }
 
 func TestAvailable(t *testing.T) {
-	low, _ := testCodecs(t, true)
-	x, _ := testCodecs(t, false)
 	for _, c := range []struct {
-		x    *Codecs
-		used int64
-		l    Limits
-		ok   bool
+		config Config
+		used   int64
+		ok     bool
 	}{
-		{x, 0, Limits{}, true},
-		{x, DefaultStreams - 1, Limits{}, true},
-		{x, DefaultStreams, Limits{}, false},
-		{low, DefaultStreamsLow - 1, Limits{}, true},
-		{low, DefaultStreamsLow, Limits{}, false},
-		{x, 1 << 20, Limits{Streams: -1}, true},
-		{x, 1, Limits{Streams: 1}, false},
-		{x, 0, Limits{Streams: 1}, true},
-		{low, DefaultStreamsLow, Limits{Streams: 100}, true},
+		{Config{}, 0, true},
+		{Config{}, DefaultStreams - 1, true},
+		{Config{}, DefaultStreams, false},
+		{Config{Low: true}, DefaultStreamsLow - 1, true},
+		{Config{Low: true}, DefaultStreamsLow, false},
+		{Config{Streams: -1}, 1 << 20, true},
+		{Config{Streams: 1}, 1, false},
+		{Config{Streams: 1}, 0, true},
+		{Config{Low: true, Streams: 100}, DefaultStreamsLow, true},
 	} {
-		c.x.encoders.Store(c.used)
-		if g := c.x.Available(c.l); g != c.ok {
-			t.Errorf("used %d %+v low %v: %v", c.used, c.l, c.x.Low(), g)
+		x, _ := testCodecs(t, c.config)
+		x.encoders.Store(c.used)
+		if g := x.Available(); g != c.ok {
+			t.Errorf("used %d %+v: %v", c.used, c.config, g)
 		}
-		c.x.encoders.Store(0)
 	}
 }
 
 func TestWrapErrors(t *testing.T) {
 	a, _ := pipePair()
-	if s, err := tc.Wrap(a, None, nil, Limits{}); err != nil || s != Stream(a) {
+	if s, err := tc.Wrap(a, None, nil, StreamLimits{}); err != nil || s != Stream(a) {
 		t.Fatal("None must not wrap")
 	}
-	if _, err := tc.Wrap(a, 9, nil, Limits{}); !errors.Is(err, ErrUnsupported) {
+	if _, err := tc.Wrap(a, 9, nil, StreamLimits{}); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("unsupported: %v", err)
 	}
-	snappyOnly, _ := testCodecs(t, false, NewSnappy(fakeSnappy{}))
-	if _, err := snappyOnly.Wrap(a, Zstd, nil, Limits{}); !errors.Is(err, ErrUnsupported) {
+	snappyOnly, _ := testCodecs(t, Config{}, NewSnappy(fakeSnappy{}))
+	if _, err := snappyOnly.Wrap(a, Zstd, nil, StreamLimits{}); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("zstd not registered: %v", err)
 	}
-	if s, err := snappyOnly.Wrap(a, Snappy, nil, Limits{}); err != nil || s == nil {
+	if s, err := snappyOnly.Wrap(a, Snappy, nil, StreamLimits{}); err != nil || s == nil {
 		t.Fatal(err)
 	}
 }
 
 func TestNilEngine(t *testing.T) {
 	var engine *fakeZstd
-	if _, err := NewCodecs(false, NewZstd(engine)); err == nil {
+	if _, err := NewCodecs(Config{}, NewZstd(engine)); err == nil {
 		t.Fatal("nil engine registered")
 	}
 }

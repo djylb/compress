@@ -75,7 +75,7 @@ func TestAlgorithm(t *testing.T) {
 	if a := Algorithm(); a.ID() != compress.Zstd {
 		t.Fatalf("ID %v", a.ID())
 	}
-	if _, err := compress.NewCodecs(false, Algorithm()); err != nil {
+	if _, err := compress.NewCodecs(compress.Config{}, Algorithm()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := (Engine{}).NewEncoder(3); err == nil {
