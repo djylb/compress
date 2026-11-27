@@ -1,3 +1,9 @@
+github.com/djylb/compress v0.0.0-20261127133629-99e714ce40d3 h1:RPpsnsB+a7PVlrHMr8dN/u32a7YRIuhRS9hOP4O5/hU=
+github.com/djylb/compress v0.0.0-20261127133629-99e714ce40d3/go.mod h1:+q0R9hpq87avqIOm1FLPak1kbZCm5is8cbY1oFuoc48=
+github.com/djylb/compress/snappy v0.0.0-20261127133629-99e714ce40d3 h1:faStfSiXQuUSX/hnJlDRXSymz9/1EYHrFpj+6MDoxGY=
+github.com/djylb/compress/snappy v0.0.0-20261127133629-99e714ce40d3/go.mod h1:NOl4Lc52Xw8z0d2G/3sHaPKXPUOkFm+RIR58fqt5AGQ=
+github.com/djylb/compress/zstd v0.0.0-20261127133629-99e714ce40d3 h1:EAqEZHm5cxUFOHYz8JHY+Fh0Wjr/WNZjf4Tshr8F/xc=
+github.com/djylb/compress/zstd v0.0.0-20261127133629-99e714ce40d3/go.mod h1:/Srb6FhyMDowGlsldhCawq3ijxY9ON4+nyKjhzq0tC0=
 github.com/golang/snappy v1.0.0 h1:Oy607GVXHs7RtbggtPBnr2RmDArIsAefDwvrdWvRhGs=
 github.com/golang/snappy v1.0.0/go.mod h1:/XxbfmMg8lxefKM7IXC3fBNl/7bRcc72aCRzEWrmP2Q=
 github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs=
