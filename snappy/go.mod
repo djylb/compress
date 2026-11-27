@@ -3,8 +3,6 @@ module github.com/djylb/compress/snappy
 go 1.26
 
 require (
-	github.com/djylb/compress v0.0.0
+	github.com/djylb/compress v0.0.0-20261127133513-b28914a9e1ca
 	github.com/klauspost/compress v1.20.5
 )
-
-replace github.com/djylb/compress => ../
