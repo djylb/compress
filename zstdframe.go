@@ -324,14 +324,14 @@ var errFrame = errors.New("not a zstd frame")
 // so the decoder is returned at the frame's end even when no more data
 // follows, and it enforces the window limit exactly.
 type zframe struct {
-	skipped bool
 	src     io.Reader
 	err     error
-	hi      int    // hdr[hi:hn] still to serve
-	hn      int    //
+	hi      int // hdr[hi:hn] still to serve
+	hn      int
 	left    int64  // bytes of the current block (or checksum) to pass
 	win     uint64 // the frame's window
 	hdr     [18]byte
+	skipped bool // a skippable frame was seen
 	crc     bool // the frame ends with a checksum
 	last    bool // the current block is the last
 	tail    bool // the checksum was queued

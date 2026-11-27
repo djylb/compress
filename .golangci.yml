@@ -4,8 +4,8 @@ linters:
   default: all
   disable:
     # Formatting and naming style that gofmt and the code's idiom already
-    # settle: blank-line placement, short names in short scopes, the
-    # if err := f(); err != nil form, embedded-field spacing.
+    # settle: blank-line placement, short names in short scopes, inline
+    # error checks with an initializer, and embedded-field spacing.
     - wsl
     - wsl_v5
     - nlreturn
@@ -50,11 +50,6 @@ linters:
   settings:
     govet:
       enable-all: true
-      disable:
-        # Checked on its own, as fieldalignment; what remains are
-        # pointer-byte reports, for which fields keep their order of
-        # meaning.
-        - fieldalignment
     gosec:
       excludes:
         - G115
@@ -65,6 +60,11 @@ linters:
       require-specific: true
   exclusions:
     rules:
+      # Fieldalignment checks struct size. For pointer-byte reports,
+      # fields keep their order of meaning.
+      - linters:
+          - govet
+        text: 'fieldalignment: .*leading bytes of pointer data'
       # Tests keep shared fixtures in package variables, seed a
       # deterministic generator and run the go tool by name.
       - path: _test\.go

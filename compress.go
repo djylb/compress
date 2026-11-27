@@ -137,8 +137,8 @@ func (x *Codecs) Low() bool { return x.low }
 
 // Low-memory mode.
 const (
-	// LowMemoryTotal: below this total memory a process should be in the
-	// low-memory mode: a hundred zstd streams already take a large share.
+	// LowMemoryTotal is the amount of memory below which a process should
+	// use low-memory mode. A hundred zstd streams already take a large share.
 	LowMemoryTotal = 1 << 30
 	// MemLimitPercent of the total memory is the soft memory limit
 	// suggested in the low-memory mode.

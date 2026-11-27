@@ -66,6 +66,51 @@ func transfer(a Direction, b io.Reader, p []byte) error {
 	return errors.Join(<-errc, err)
 }
 
+// RoundTrip sends data in pieces in both directions, ending each with FIN.
+func RoundTrip(a, b Direction, up, down []byte) error {
+	sent := make(chan error, 2)
+	send := func(s Direction, p []byte) {
+		err := sendPieces(s, p)
+		if err != nil {
+			s.Cancel(err)
+		}
+		sent <- err
+	}
+	go send(a, up)
+	go send(b, down)
+
+	gotUp, upErr := io.ReadAll(b)
+	if upErr != nil {
+		b.Cancel(upErr)
+	}
+	gotDown, downErr := io.ReadAll(a)
+	if downErr != nil {
+		a.Cancel(downErr)
+	}
+	if err := errors.Join(upErr, downErr, <-sent, <-sent); err != nil {
+		return err
+	}
+	if !bytes.Equal(gotUp, up) || !bytes.Equal(gotDown, down) {
+		return errors.New("round-trip data differs")
+	}
+	return nil
+}
+
+func sendPieces(s Direction, p []byte) error {
+	for len(p) > 0 {
+		k := min(len(p), 1+len(p)%33000)
+		n, err := s.Write(p[:k])
+		if err != nil {
+			return err
+		}
+		if n != k {
+			return io.ErrShortWrite
+		}
+		p = p[k:]
+	}
+	return s.CloseWrite()
+}
+
 // WaitFor yields until the condition holds or its deadline expires.
 func WaitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()

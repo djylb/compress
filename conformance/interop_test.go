@@ -40,7 +40,7 @@ func TestInterop(t *testing.T) {
 		_ = ca.CloseWrite()
 		w := <-out
 		if got := plainDecode(t, compress.Zstd, w); !bytes.Equal(got, p) {
-			t.Fatalf("%s: klauspost stream reader differs", name)
+			t.Fatalf("%s: reference zstd stream reader differs", name)
 		}
 		if _, err := exec.LookPath("zstd"); err == nil {
 			f := t.TempDir() + "/x.zst"
@@ -82,7 +82,7 @@ func zcli(t *testing.T, in []byte, args ...string) []byte {
 
 // TestInteropFromOthers: frames other encoders make are read: the zstd
 // command's single-segment frames with content size and checksum, raw
-// blocks, an empty frame, a skippable frame, klauspost's multi-frame
+// blocks, an empty frame, a skippable frame, the reference encoder's multi-frame
 // streams; a window above the declaration is refused.
 func TestInteropFromOthers(t *testing.T) {
 	p, r := payload(300<<10), randBytes(50<<10)
@@ -108,7 +108,7 @@ func TestInteropFromOthers(t *testing.T) {
 			t.Fatal("a 128 KiB window passed a 64 KiB declaration")
 		}
 	} else {
-		t.Log("no zstd command: only the klauspost frames are checked")
+		t.Log("no zstd command: only frames from the reference encoder are checked")
 	}
 	var buf bytes.Buffer
 	e, _ := kz.NewWriter(&buf, kz.WithWindowSize(64<<10))
@@ -122,7 +122,7 @@ func TestInteropFromOthers(t *testing.T) {
 	_ = e.Close()
 	want := append(append(append([]byte{}, p[:100000]...), r...), p...)
 	if got, err := recv(buf.Bytes(), compress.Limits{RecvWindow: 64 << 10}); err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("klauspost -> us: %v", err)
+		t.Fatalf("reference encoder -> stream decoder: %v", err)
 	}
 }
 

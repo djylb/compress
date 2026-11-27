@@ -29,3 +29,14 @@ func TestTransferWriteFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestRoundTripWriteFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := Pair()
+		want := errors.New("write failed")
+		err := RoundTrip(failingWriter{a, want}, b, []byte("ab"), []byte("cd"))
+		if !errors.Is(err, want) || !errors.Is(b.Cause(), want) {
+			t.Fatalf("round trip returned %v, peer cancelled with %v", err, b.Cause())
+		}
+	})
+}

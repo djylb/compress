@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/djylb/compress"
+	"github.com/djylb/compress/internal/teststream"
 )
 
 // TestRoundTrip sends data both ways at once with half-close, small writes
@@ -16,28 +17,8 @@ func TestRoundTrip(t *testing.T) {
 	for _, alg := range tc.Algs() {
 		for _, n := range []int{0, 1, 70 << 10, 4 << 20} {
 			ca, cb := pair(t, alg, compress.Limits{})
-			up, down := payload(n), payload(n/3)
-			errc := make(chan error, 2)
-			send := func(s compress.Stream, p []byte) {
-				for len(p) > 0 {
-					k := min(len(p), 1+len(p)%33000)
-					if _, err := s.Write(p[:k]); err != nil {
-						errc <- err
-						return
-					}
-					p = p[k:]
-				}
-				errc <- s.CloseWrite()
-			}
-			go send(ca, up)
-			go send(cb, down)
-			gotUp, err1 := io.ReadAll(cb)
-			gotDown, err2 := io.ReadAll(ca)
-			if err1 != nil || err2 != nil || <-errc != nil || <-errc != nil {
-				t.Fatalf("alg %v n %d: %v %v", alg, n, err1, err2)
-			}
-			if !bytes.Equal(gotUp, up) || !bytes.Equal(gotDown, down) {
-				t.Fatalf("alg %v n %d: data differs", alg, n)
+			if err := teststream.RoundTrip(ca, cb, payload(n), payload(n/3)); err != nil {
+				t.Fatalf("alg %v n %d: %v", alg, n, err)
 			}
 			_ = ca.Close()
 			_ = cb.Close()

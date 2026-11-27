@@ -13,11 +13,11 @@ import (
 )
 
 func jsonish(n int) []byte {
-	var b bytes.Buffer
-	for i := 0; b.Len() < n; i++ {
-		fmt.Fprintf(&b, `{"id":%d,"user":"user%d","status":"active","items":[1,2,3],"ts":%d}`+"\n", i, i%97, 1700000000+i*13)
+	data := make([]byte, 0, n)
+	for i := 0; len(data) < n; i++ {
+		data = fmt.Appendf(data, `{"id":%d,"user":"user%d","status":"active","items":[1,2,3],"ts":%d}`+"\n", i, i%97, 1700000000+i*13)
 	}
-	return b.Bytes()[:n]
+	return data[:n]
 }
 
 // sendAll writes data in pieces of ws on a fresh stream and returns the
@@ -63,7 +63,7 @@ func TestSmallWriteOverhead(t *testing.T) {
 		scale = 4
 	}
 	jsonData := jsonish(1 << 20 / scale)
-	line := []byte("GET /index.html HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nUser-Agent: curl/8\r\n\r\n")[:80]
+	line := []byte("GET /index.html HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nUser-Agent: test/8\r\n\r\n")[:80]
 	httpData := bytes.Repeat(line, 5000/scale)
 	ones := bytes.Repeat([]byte{'a'}, 100000/scale)
 	for _, c := range []struct {
