@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"runtime"
 	"testing"
 
 	"github.com/djylb/compress"
@@ -59,7 +60,14 @@ var payload = teststream.Payload
 
 var randBytes = teststream.Random
 
-var heapNow = teststream.HeapNow
+// heapNow samples retained heap after two garbage collections.
+func heapNow() int64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
+}
 
 // transfer writes p on a and reads it on b.
 var transfer = teststream.Transfer

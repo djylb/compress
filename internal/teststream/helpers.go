@@ -26,15 +26,6 @@ func Random(n int) []byte {
 	return sha3.SumSHAKE256([]byte("codec tests"), n)
 }
 
-// HeapNow samples retained heap after two garbage collections.
-func HeapNow() int64 {
-	runtime.GC()
-	runtime.GC()
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	return int64(m.HeapAlloc)
-}
-
 // Transfer checks delivery of a write over a duplex pair.
 func Transfer(t *testing.T, a Direction, b io.Reader, p []byte) {
 	t.Helper()
