@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"runtime"
 	"testing"
+
+	"github.com/djylb/scaletest"
 
 	"github.com/djylb/compress"
 	"github.com/djylb/compress/internal/teststream"
@@ -61,13 +62,7 @@ var payload = teststream.Payload
 var randBytes = teststream.Random
 
 // heapNow samples retained heap after two garbage collections.
-func heapNow() int64 {
-	runtime.GC()
-	runtime.GC()
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	return int64(m.HeapAlloc)
-}
+var heapNow = scaletest.HeapAlloc
 
 // transfer writes p on a and reads it on b.
 var transfer = teststream.Transfer
