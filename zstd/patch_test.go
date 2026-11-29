@@ -25,7 +25,7 @@ func randomPatchData(n int) []byte {
 func TestPatchRoundTrip(t *testing.T) {
 	large := randomPatchData((9 << 20) + 17)
 	changed := bytes.Clone(large)
-	copy(changed[100:], []byte("change near the start"))
+	copy(changed[100:], "change near the start")
 	for _, tc := range []struct {
 		name         string
 		base, target []byte
