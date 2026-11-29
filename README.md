@@ -182,6 +182,12 @@ one frame with a content size and checksum. The decoder enforces
 `FileWindow` and an output limit in bytes. A zero output limit uses
 `DefaultFileLimit` (64 MiB) and a negative one allows unlimited output.
 
+Use `zstd.EncodePatch(base, target)` when the receiver already has the base
+file. Decode the patch with `zstd.DecodePatch(reader, base, limit)`. A base
+dictionary ID mismatch returns `zstd.ErrPatchBase`. Patch frames carry the
+size and checksum of the target. The encoder returns nil for input beyond
+its codec window.
+
 ## Layout and tests
 
 The repository has four modules. The standard-library-only core is tested
