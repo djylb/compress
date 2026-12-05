@@ -1,9 +1,9 @@
-github.com/djylb/compress v0.0.0-20261129120950-7290e6da2ee8 h1:qwWUMB+UiedSq11DnANb8X13PbcOCzgjlOap33LStBY=
-github.com/djylb/compress v0.0.0-20261129120950-7290e6da2ee8/go.mod h1:DlUmrI5XwAk7VbfPW2RLRyO1NktE4E+Qvm/69fF0CYU=
-github.com/djylb/compress/snappy v0.0.0-20261129120950-7290e6da2ee8 h1:NrMTyozVyGaKKSOxt0QONQfQP6oRn8SqmXyEFYpWgQY=
-github.com/djylb/compress/snappy v0.0.0-20261129120950-7290e6da2ee8/go.mod h1:DC0pw+rn9q1002yKkRMt9jjso20e7ZChFpZOm7cQR5o=
-github.com/djylb/compress/zstd v0.0.0-20261129120950-7290e6da2ee8 h1:tHgFO2VH6asl/Ur698BelboOsAvbxvxqUY5EWOgY4TI=
-github.com/djylb/compress/zstd v0.0.0-20261129120950-7290e6da2ee8/go.mod h1:Krz68aDe3r3TSYBik4PRKF39yFbbyClWQPePV64WTks=
+github.com/djylb/compress v0.0.0-20261205071600-925de4bcb65a h1:WaoH4HVCUcwFy8g7rqELwFtloRtreqfWRXzj5sB0RZw=
+github.com/djylb/compress v0.0.0-20261205071600-925de4bcb65a/go.mod h1:DlUmrI5XwAk7VbfPW2RLRyO1NktE4E+Qvm/69fF0CYU=
+github.com/djylb/compress/snappy v0.0.0-20261205071600-925de4bcb65a h1:NkxVIl5FHm+uBdTxGvSTZt72uJXMlq2rkvB9vSlU7SI=
+github.com/djylb/compress/snappy v0.0.0-20261205071600-925de4bcb65a/go.mod h1:ovoh+k+SJox1wsKpXEQlEQMg1888lweQLuRHbcItxc4=
+github.com/djylb/compress/zstd v0.0.0-20261205071600-925de4bcb65a h1:fRGFifJo8f45+lkRD+QEGSNJGnNEkkkF7xyXva6y3wI=
+github.com/djylb/compress/zstd v0.0.0-20261205071600-925de4bcb65a/go.mod h1:NuAAAmp6jL+6g9RBANPJOkmx9RCupAikI3+AZprQ5Vo=
 github.com/djylb/scaletest v0.0.0-20261128090053-3d82661a7437 h1:5bqstpwpsM6rku0ndP7gqMmVtlMYazqKAPNlT/KPqEk=
 github.com/djylb/scaletest v0.0.0-20261128090053-3d82661a7437/go.mod h1:RhF1+DEk2fqDNJbxt8tvVNYEQ2KKzgL4NjS8RiIDgyI=
 github.com/golang/snappy v1.0.0 h1:Oy607GVXHs7RtbggtPBnr2RmDArIsAefDwvrdWvRhGs=
