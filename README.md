@@ -97,6 +97,10 @@ A negative value lifts the corresponding limit. All window fields use
 | `StreamLimits.MaxRatio`   | Output beyond 16 MiB + input × ratio is an error      | 4096                                |
 | `StreamLimits.Idle`       | Idle time for this stream                             | `Config.Idle`                       |
 
+Set `Config.DisableEncoding` to use no encoder slots, even when `Streams`
+is unlimited. `Available` returns false, writes use passthrough and reads
+still decode compressed data.
+
 Declare `codecs.DeclaredWindow()` to the peer once per session. The peer
 passes it as its `PeerWindow`, and the receiver enforces the declared value
 on every zstd frame it reads. If a session declares a different value,

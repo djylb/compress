@@ -36,10 +36,11 @@ const (
 // For numeric fields, zero takes the default and a negative value lifts
 // the limit, subject to the documented window ceilings.
 type Config struct {
-	MaxWindow int64         // maximum declared receive window in bytes; see Codecs.DeclaredWindow
-	Streams   int64         // encoder slots; DefaultStreams or DefaultStreamsLow
-	Idle      time.Duration // DefaultIdle; negative disables idle frame ends and stall resets
-	Low       bool          // enable low-memory mode
+	MaxWindow       int64         // maximum declared receive window in bytes; see Codecs.DeclaredWindow
+	Streams         int64         // encoder slots; DefaultStreams or DefaultStreamsLow
+	Idle            time.Duration // DefaultIdle; negative disables idle frame ends and stall resets
+	Low             bool          // enable low-memory mode
+	DisableEncoding bool          // use no encoder slots, even with unlimited Streams. Decoding stays enabled.
 }
 
 // StreamLimits sets per-stream limits. For numeric fields, zero takes the
@@ -213,6 +214,9 @@ func Common(lists ...[]Alg) []Alg {
 }
 
 func (x *Codecs) streams() (int64, bool) {
+	if x.config.DisableEncoding {
+		return 0, true
+	}
 	if x.config.Low {
 		return value(x.config.Streams, DefaultStreamsLow)
 	}

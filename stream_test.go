@@ -975,3 +975,19 @@ func TestIdlePeerWait(t *testing.T) {
 		})
 	}
 }
+
+func TestNoEncoderSlots(t *testing.T) {
+	x, _ := testCodecs(t, Config{DisableEncoding: true, Streams: -1})
+	p := runs(100 << 10)
+	for _, alg := range x.Algs() {
+		if raw := compressedOn(t, x, alg, p, true, StreamLimits{}); len(raw) < len(p) {
+			t.Errorf("%v used an encoder", alg)
+		}
+		a, b := pipePair()
+		cb := mustWrap(t, x, b, alg, nil, StreamLimits{})
+		got, _, err := teststream.Decode(a, cb, compressed(t, alg, p, true))
+		if err != nil || !bytes.Equal(got, p) {
+			t.Errorf("%v decode: %d bytes, %v", alg, len(got), err)
+		}
+	}
+}

@@ -18,6 +18,7 @@
   (the `conformance` interop tests).
 - Zero values of the limit fields in `Config` and `StreamLimits` mean the
   default and negative ones unlimited; keep that for new fields.
+  `Config.DisableEncoding` disables all encoder slots and keeps decoding available.
 - Tests must be deterministic and bounded: poll for conditions instead of
   sleeping, and no long runs.
 - Loops that retry non-blocking calls (tests included) must yield, e.g. with
