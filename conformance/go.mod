@@ -6,7 +6,7 @@ require (
 	github.com/djylb/compress v0.0.0-20261221044104-9862edf3854c
 	github.com/djylb/compress/snappy v0.0.0-20261221044104-9862edf3854c
 	github.com/djylb/compress/zstd v0.0.0-20261221044104-9862edf3854c
-	github.com/djylb/scaletest v0.0.0-20261221161501-5bb33e7fda5f
+	github.com/djylb/scaletest v0.0.0-20261221164714-0d4900c4e02a
 	github.com/golang/snappy v1.0.0
 	github.com/klauspost/compress v1.20.5
 )
