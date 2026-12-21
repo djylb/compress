@@ -400,6 +400,11 @@ func (x *Codecs) Sweep(spawn func(func())) {
 		}
 	}
 	x.mu.Unlock()
+	// An inline frame end can wait for the peer to read. Reset stalled
+	// streams first, including streams with an idle outgoing frame.
+	for _, entry := range stalled {
+		entry.c.stalled(entry.wait)
+	}
 	for _, c := range idle {
 		f := func() { c.idleEnd(g) }
 		if spawn == nil {
@@ -407,9 +412,6 @@ func (x *Codecs) Sweep(spawn func(func())) {
 		} else {
 			spawn(f)
 		}
-	}
-	for _, entry := range stalled {
-		entry.c.stalled(entry.wait)
 	}
 }
 

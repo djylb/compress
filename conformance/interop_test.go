@@ -279,3 +279,26 @@ sys.stdout.buffer.write(plain)
 		})
 	}
 }
+
+func FuzzStreamRoundTrip(f *testing.F) {
+	f.Add([]byte{}, false)
+	f.Add([]byte("one small write"), true)
+	f.Add(payload(8<<10), false)
+	f.Fuzz(func(t *testing.T, data []byte, smallWindow bool) {
+		const maxInput = 64 << 10
+		if len(data) > maxInput {
+			t.Skip()
+		}
+		var limits compress.StreamLimits
+		if smallWindow {
+			limits.SendWindow = 255
+		}
+		for _, alg := range tc.Algs() {
+			wire := compressedOn(t, tc, alg, data, true, limits)
+			got, _, err := decode(t, alg, wire, limits)
+			if err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("%v: got %d bytes, want %d, error %v", alg, len(got), len(data), err)
+			}
+		}
+	})
+}

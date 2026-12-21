@@ -3,9 +3,11 @@ package compress
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 // TestIdleStreamsHoldNoCodec: 1000 live streams that carried data both
@@ -153,6 +155,52 @@ func TestRunSweeper(t *testing.T) {
 		})
 		if g, stats := x.gen.Load(), x.Stats(); g != 3 || stats.Open != 0 || stats.Encoders != 0 {
 			t.Fatalf("after %d sweeps: %+v", g, stats)
+		}
+	})
+}
+
+func TestSweepCancelsStallBeforeInlineFrameEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x, _ := testCodecs(t, Config{Idle: time.Nanosecond})
+		peer, wire := pipePair()
+		header := append([]byte(zstdMagic), 0, windowDesc(minWindow))
+		c := mustWrap(t, x, wire, Zstd, header, StreamLimits{})
+
+		read := make(chan error, 1)
+		go func() { _, err := c.Read(make([]byte, 1)); read <- err }()
+		synctest.Wait()
+
+		for range stallGens - 1 {
+			x.Sweep(nil)
+		}
+		drained := make(chan error, 1)
+		go func() { _, err := peer.Read(make([]byte, 64)); drained <- err }()
+		if _, err := c.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-drained; err != nil {
+			t.Fatal(err)
+		}
+		x.Sweep(nil)
+
+		swept := make(chan struct{})
+		go func() { x.Sweep(nil); close(swept) }()
+		synctest.Wait()
+		select {
+		case <-swept:
+		default:
+			c.Cancel(errCancelled)
+			<-swept
+			t.Fatal("idle frame end blocked the stall cancellation")
+		}
+		if err := <-read; err == nil {
+			t.Fatal("stalled read returned without an error")
+		}
+		if err := peer.Cause(); !errors.Is(err, errStalled) {
+			t.Fatal(err)
+		}
+		if stats := x.Stats(); stats != (Stats{}) {
+			t.Fatal(stats)
 		}
 	})
 }
