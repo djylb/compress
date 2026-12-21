@@ -1,4 +1,4 @@
-github.com/djylb/compress v0.0.0-20261214061405-575a0ba3dfec h1:BNhZpD64AoooLCnAPezHIiZ4gxVVamF4NxKOdhLgook=
-github.com/djylb/compress v0.0.0-20261214061405-575a0ba3dfec/go.mod h1:DlUmrI5XwAk7VbfPW2RLRyO1NktE4E+Qvm/69fF0CYU=
+github.com/djylb/compress v0.0.0-20261220084440-c08293b63d8e h1:GxZ/qQt67s90MKMxgBPiV8HmZnUpp9i0Qw/TaLBaiTA=
+github.com/djylb/compress v0.0.0-20261220084440-c08293b63d8e/go.mod h1:DlUmrI5XwAk7VbfPW2RLRyO1NktE4E+Qvm/69fF0CYU=
 github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs=
 github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
