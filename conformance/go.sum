@@ -1,9 +1,9 @@
-github.com/djylb/compress v0.0.0-20261221044104-9862edf3854c h1:M9RaffmpAxSbW4eSsxO5dhUVHHKgRm2IZKOxra+NGqg=
-github.com/djylb/compress v0.0.0-20261221044104-9862edf3854c/go.mod h1:DlUmrI5XwAk7VbfPW2RLRyO1NktE4E+Qvm/69fF0CYU=
-github.com/djylb/compress/snappy v0.0.0-20261221044104-9862edf3854c h1:LSzhoZj+TjvZm3dP+oIaEQ9l8oVn2MA5TEqgHBvkFoE=
-github.com/djylb/compress/snappy v0.0.0-20261221044104-9862edf3854c/go.mod h1:Ofvl0StKcwYfRIJot+yy3qGFMWLbxP3r7lo4CFquaNQ=
-github.com/djylb/compress/zstd v0.0.0-20261221044104-9862edf3854c h1:S/Yvv5ahK0SWc5W8dtevOOPguI3S3iO8vI1dsPvtvEg=
-github.com/djylb/compress/zstd v0.0.0-20261221044104-9862edf3854c/go.mod h1:DMMIE8LXvmazSpt0xc1dGKPX6HxL9NhcyHzDNwXNw7s=
+github.com/djylb/compress v0.0.0-20261223124750-e900a3d61c07 h1:7v+/pXcjX/D4zZLQmSiGnl9SJRY+2iNyPvbeTX5a6hk=
+github.com/djylb/compress v0.0.0-20261223124750-e900a3d61c07/go.mod h1:DlUmrI5XwAk7VbfPW2RLRyO1NktE4E+Qvm/69fF0CYU=
+github.com/djylb/compress/snappy v0.0.0-20261223124750-e900a3d61c07 h1:VhGwlcijY/SCoBHPxASZz584wqgeNPGCcN/+Ih9Sg68=
+github.com/djylb/compress/snappy v0.0.0-20261223124750-e900a3d61c07/go.mod h1:nHI+nJLbjyWE+N02bWypFlddoe8kA6WeLl8XTyqtNOM=
+github.com/djylb/compress/zstd v0.0.0-20261223124750-e900a3d61c07 h1:JbzB6ad5WXOans16r4Nj/v8PsZ7QlReILgp60eMWR04=
+github.com/djylb/compress/zstd v0.0.0-20261223124750-e900a3d61c07/go.mod h1:ueOHEXirXhBoZ01eiM24S8VMaRMl2yPcrz2d8OpubF4=
 github.com/djylb/scaletest v0.0.0-20261221164714-0d4900c4e02a h1:eNAFayjmdWNLx2e7W5a2mKzUY10p/HD18xeV0SpVdIw=
 github.com/djylb/scaletest v0.0.0-20261221164714-0d4900c4e02a/go.mod h1:RhF1+DEk2fqDNJbxt8tvVNYEQ2KKzgL4NjS8RiIDgyI=
 github.com/golang/snappy v1.0.0 h1:Oy607GVXHs7RtbggtPBnr2RmDArIsAefDwvrdWvRhGs=

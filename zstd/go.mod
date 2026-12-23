@@ -3,6 +3,6 @@ module github.com/djylb/compress/zstd
 go 1.27
 
 require (
-	github.com/djylb/compress v0.0.0-20261220084440-c08293b63d8e
+	github.com/djylb/compress v0.0.0-20261223124750-e900a3d61c07
 	github.com/klauspost/compress v1.21.0
 )
