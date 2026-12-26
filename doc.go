@@ -59,4 +59,8 @@
 // Invalid, truncated, over-window or over-ratio input makes Read return an
 // error wrapping ErrCorrupt, after the transport was cancelled with that
 // error. Errors of the transport are passed through unchanged.
+//
+// After a failed compressed write, later calls of Write, CloseWrite and Close
+// return that first error, and CloseWrite still ends the write direction.
+// Close waits for pending writes; use Cancel when the peer stopped reading.
 package compress

@@ -2,6 +2,7 @@ package compress_test
 
 import (
 	"fmt"
+	"net"
 
 	"github.com/djylb/compress"
 )
@@ -16,6 +17,25 @@ func (storedSnappy) Encode(dst, src []byte) []byte        { return append(dst[:0
 func (storedSnappy) DecodedLen(block []byte) (int, error) { return len(block), nil }
 func (storedSnappy) Decode(dst, block []byte) ([]byte, error) {
 	return append(dst[:0], block...), nil
+}
+
+// tcpStream makes a TCP connection a compress.Stream. Read, Write, Close and
+// CloseWrite are already there.
+type tcpStream struct{ *net.TCPConn }
+
+// Cancel resets the connection, so that the peer sees an abort and not an end
+// of the data.
+func (s tcpStream) Cancel(error) {
+	_ = s.SetLinger(0)
+	_ = s.Close()
+}
+
+// A TCP connection needs one more method to be compressed.
+func ExampleStream() {
+	var stream any = tcpStream{}
+	_, ok := stream.(compress.Stream)
+	fmt.Println(ok)
+	// Output: true
 }
 
 // The two endpoints exchange the algorithms they can decompress. Common
